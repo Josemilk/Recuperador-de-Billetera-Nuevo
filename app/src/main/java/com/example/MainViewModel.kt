@@ -1,0 +1,213 @@
+package com.example
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.ActivityLogEntry
+import com.example.data.CryptoRecoveryEngine
+import com.example.data.WalletItem
+import com.example.data.NetworkActivityItem
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.BufferedReader
+import java.io.InputStreamReader
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    val engine = CryptoRecoveryEngine(application)
+
+    // UI States
+    private val _userWords = MutableStateFlow<List<String>>(emptyList())
+    val userWords: StateFlow<List<String>> = _userWords.asStateFlow()
+
+    private val _wordPack = MutableStateFlow<List<String>>(emptyList())
+    val wordPack: StateFlow<List<String>> = _wordPack.asStateFlow()
+
+    private val _passphrase = MutableStateFlow("")
+    val passphrase: StateFlow<String> = _passphrase.asStateFlow()
+
+    // Scanner live stats
+    private val _cps = MutableStateFlow(0)
+    val cps: StateFlow<Int> = _cps.asStateFlow()
+
+    private val _isGenerating = MutableStateFlow(false)
+    val isGenerating: StateFlow<Boolean> = _isGenerating.asStateFlow()
+
+    private val _isQuerying = MutableStateFlow(false)
+    val isQuerying: StateFlow<Boolean> = _isQuerying.asStateFlow()
+
+    private val _totalCreated = MutableStateFlow(0L)
+    val totalCreated: StateFlow<Long> = _totalCreated.asStateFlow()
+
+    private val _invalidCount = MutableStateFlow(0L)
+    val invalidCount: StateFlow<Long> = _invalidCount.asStateFlow()
+
+    private val _validCount = MutableStateFlow(0L)
+    val validCount: StateFlow<Long> = _validCount.asStateFlow()
+
+    private val _balanceFoundCount = MutableStateFlow(0L)
+    val balanceFoundCount: StateFlow<Long> = _balanceFoundCount.asStateFlow()
+
+    private val _skippedCount = MutableStateFlow(0L)
+    val skippedCount: StateFlow<Long> = _skippedCount.asStateFlow()
+
+    private val _queryProgress = MutableStateFlow("0 / 0")
+    val queryProgress: StateFlow<String> = _queryProgress.asStateFlow()
+
+    private val _currentSequence = MutableStateFlow("")
+    val currentSequence: StateFlow<String> = _currentSequence.asStateFlow()
+
+    private val _activityLogs = MutableStateFlow<List<ActivityLogEntry>>(emptyList())
+    val activityLogs: StateFlow<List<ActivityLogEntry>> = _activityLogs.asStateFlow()
+
+    private val _wallets = MutableStateFlow<List<WalletItem>>(emptyList())
+    val wallets: StateFlow<List<WalletItem>> = _wallets.asStateFlow()
+
+    private val _validPhrases = MutableStateFlow<List<String>>(emptyList())
+
+    // Search state
+    private val _searchResults = MutableStateFlow<List<WalletItem>>(emptyList())
+    val searchResults: StateFlow<List<WalletItem>> = _searchResults.asStateFlow()
+
+    // Network state
+    private val _networkActivity = MutableStateFlow<NetworkActivityItem?>(null)
+    val networkActivity: StateFlow<NetworkActivityItem?> = _networkActivity.asStateFlow()
+
+    init {
+        loadDefaultWordPack(application)
+
+        engine.onSequenceUpdate = { seq ->
+            _currentSequence.update { seq }
+        }
+        engine.onLogUpdate = { log ->
+            _activityLogs.update { listOf(log) + it.take(99) }
+            if (log.type == "VALID") {
+                _validPhrases.update { it + log.details }
+            }
+        }
+        engine.onStatsUpdate = {
+            _cps.update { engine.combinationsPerSecond }
+            _totalCreated.update { engine.totalCombinationsCreated }
+            _invalidCount.update { engine.invalidCount }
+            _validCount.update { engine.validCount }
+            _balanceFoundCount.update { engine.balanceFoundCount }
+            _skippedCount.update { engine.skippedCount }
+            _queryProgress.update { engine.queryProgressText }
+        }
+        engine.onWalletFound = { wallet ->
+            _wallets.update { listOf(wallet) + it }
+        }
+    }
+
+    private fun loadDefaultWordPack(app: Application) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val inputStream = app.assets.open("english_word_pack.txt")
+                val reader = BufferedReader(InputStreamReader(inputStream))
+                val words = mutableListOf<String>()
+                var line = reader.readLine()
+                while (line != null) {
+                    if (line.isNotBlank()) words.add(line.trim().lowercase())
+                    line = reader.readLine()
+                }
+                reader.close()
+                _wordPack.update { words }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+    }
+
+    fun addUserWords(words: List<String>) {
+        _userWords.update { it + words }
+    }
+
+    fun setWordPack(words: List<String>) {
+        _wordPack.update { words }
+    }
+
+    fun updatePassphrase(pass: String) {
+        _passphrase.update { pass }
+    }
+
+    fun replaceWord(index: Int, newWord: String) {
+        _userWords.update { list ->
+            list.toMutableList().apply {
+                if (index in indices) set(index, newWord)
+            }
+        }
+    }
+
+    fun removeWord(index: Int) {
+        _userWords.update { list ->
+            list.toMutableList().apply {
+                if (index in indices) removeAt(index)
+            }
+        }
+    }
+
+    fun clearWords() {
+        _userWords.update { emptyList() }
+    }
+
+    fun toggleGeneration() {
+        if (_isGenerating.value) {
+            engine.pauseGeneration()
+            _isGenerating.update { false }
+        } else {
+            engine.startGeneration(_userWords.value, _wordPack.value, _passphrase.value)
+            _isGenerating.update { true }
+        }
+    }
+
+    fun toggleQuery() {
+        if (_isQuerying.value) {
+            engine.pauseQuery()
+            _isQuerying.update { false }
+        } else {
+            engine.startBlockchainQuery(_validPhrases.value, _passphrase.value)
+            _isQuerying.update { true }
+        }
+    }
+
+    fun stopAll() {
+        engine.stopAll()
+        _isGenerating.update { false }
+        _isQuerying.update { false }
+    }
+
+    fun resetAll() {
+        engine.resetAll()
+        _isGenerating.update { false }
+        _isQuerying.update { false }
+        _totalCreated.update { 0L }
+        _invalidCount.update { 0L }
+        _validCount.update { 0L }
+        _balanceFoundCount.update { 0L }
+        _skippedCount.update { 0L }
+        _queryProgress.update { "0 / 0" }
+        _currentSequence.update { "" }
+        _activityLogs.update { emptyList() }
+    }
+
+    fun search(query: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = engine.searchMatch(query, _validPhrases.value)
+            _searchResults.update { res }
+        }
+    }
+
+    fun queryNetwork(query: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = engine.queryNetworkActivity(query)
+            _networkActivity.update { res }
+        }
+    }
+
+    fun clearNetworkResults() {
+        _networkActivity.update { null }
+    }
+}

@@ -1,0 +1,303 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.MainViewModel
+
+@Composable
+fun ScannerScreen(viewModel: MainViewModel) {
+    val cps by viewModel.cps.collectAsState()
+    val isGenerating by viewModel.isGenerating.collectAsState()
+    val isQuerying by viewModel.isQuerying.collectAsState()
+    val totalCreated by viewModel.totalCreated.collectAsState()
+    val invalidCount by viewModel.invalidCount.collectAsState()
+    val validCount by viewModel.validCount.collectAsState()
+    val balanceFoundCount by viewModel.balanceFoundCount.collectAsState()
+    val skippedCount by viewModel.skippedCount.collectAsState()
+    val queryProgress by viewModel.queryProgress.collectAsState()
+    val currentSequence by viewModel.currentSequence.collectAsState()
+    val activityLogs by viewModel.activityLogs.collectAsState()
+    val passphrase by viewModel.passphrase.collectAsState()
+    val wordPack by viewModel.wordPack.collectAsState()
+
+    val scrollState = rememberScrollState()
+
+    val statusButtonText = when {
+        isGenerating -> "Activo"
+        isQuerying -> "Consultando"
+        else -> "Pausa"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Scanner & Monitor",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            IconButton(
+                onClick = { viewModel.resetAll() },
+                modifier = Modifier.minimumInteractiveComponentSize().size(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "Refrescar desde el principio",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+
+        // Monitor en Tiempo Real Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFFA7FFEB))
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Monitor en Tiempo Real",
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF003D33)
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color.White,
+                        modifier = Modifier.height(36.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = statusButtonText,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF00695C),
+                                fontSize = 14.sp
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = "${wordPack.size} palabras • $cps comb/s • multi-cadena",
+                    fontSize = 15.sp,
+                    color = Color(0xFF004D40),
+                    fontWeight = FontWeight.Medium
+                )
+
+                // Progress Bar with indicator
+                Box(modifier = Modifier.fillMaxWidth().height(12.dp), contentAlignment = Alignment.CenterEnd) {
+                    LinearProgressIndicator(
+                        progress = { (totalCreated % 10000) / 10000f },
+                        modifier = Modifier.fillMaxWidth().height(6.dp),
+                        color = Color(0xFF00796B),
+                        trackColor = Color(0xFF80CBC4)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Espacio total: 5,27×10^39 • Omitidas: $skippedCount",
+                        fontSize = 13.sp,
+                        color = Color(0xFF004D40)
+                    )
+                    Text(
+                        text = "Progreso Query: $queryProgress",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF004D40)
+                    )
+                }
+            }
+        }
+
+        // 4 Expanding Counter Boxes
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            CounterBox(title = "Creadas", count = totalCreated.toString(), modifier = Modifier.weight(1f))
+            CounterBox(title = "Inválidas", count = invalidCount.toString(), modifier = Modifier.weight(1f))
+            CounterBox(title = "Válidas", count = validCount.toString(), modifier = Modifier.weight(1f))
+            CounterBox(title = "Con Saldo", count = balanceFoundCount.toString(), modifier = Modifier.weight(1f), isHighlight = true)
+        }
+
+        OutlinedTextField(
+            value = passphrase,
+            onValueChange = { viewModel.updatePassphrase(it) },
+            label = { Text("Passphrase (Opcional)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                Text("Secuencia Actual en Vivo:", style = MaterialTheme.typography.labelMedium)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = if (currentSequence.isEmpty()) "Esperando inicio..." else currentSequence,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = { viewModel.toggleGeneration() },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isGenerating) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                ),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Icon(
+                    imageVector = if (isGenerating) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = null
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(if (isGenerating) "Pausar Gen" else "Play Gen", style = MaterialTheme.typography.bodySmall)
+            }
+
+            Button(
+                onClick = { viewModel.stopAll() },
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Icon(Icons.Default.Stop, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer)
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Stop", color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodySmall)
+            }
+
+            Button(
+                onClick = { viewModel.toggleQuery() },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isQuerying) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary
+                ),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Icon(
+                    imageVector = if (isQuerying) Icons.Default.Pause else Icons.Default.CloudSync,
+                    contentDescription = null
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(if (isQuerying) "Pausar Query" else "Play Query", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+
+        Divider()
+
+        Text(
+            text = "Registro de la Actividad en Vivo",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+
+        if (activityLogs.isEmpty()) {
+            Text("Sin actividad registrada aún.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                activityLogs.take(30).forEach { log ->
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = when (log.type) {
+                                "BALANCE" -> MaterialTheme.colorScheme.primaryContainer
+                                "VALID" -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                                else -> MaterialTheme.colorScheme.surface
+                            }
+                        )
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(log.timestamp, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                Text(log.type, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            }
+                            Text(log.message, style = MaterialTheme.typography.bodyMedium)
+                            if (log.details.isNotEmpty()) {
+                                Text(
+                                    log.details,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CounterBox(title: String, count: String, modifier: Modifier = Modifier, isHighlight: Boolean = false) {
+    Card(
+        modifier = modifier,
+        colors = CardDefaults.cardColors(
+            containerColor = if (isHighlight) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
+        )
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(title, style = MaterialTheme.typography.labelSmall)
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = count,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
+    }
+}
