@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.MainViewModel
 
+
 @Composable
 fun ScannerScreen(viewModel: MainViewModel) {
     val cps by viewModel.cps.collectAsState()
@@ -33,11 +35,14 @@ fun ScannerScreen(viewModel: MainViewModel) {
     val activityLogs by viewModel.activityLogs.collectAsState()
     val passphrase by viewModel.passphrase.collectAsState()
     val wordPack by viewModel.wordPack.collectAsState()
+    val validPhrases by viewModel.validPhrases.collectAsState()
 
     val scrollState = rememberScrollState()
+    var showValidPhrasesDialog by remember { mutableStateOf(false) }
 
     val statusButtonText = when {
         isGenerating -> "Activo"
+
         isQuerying -> "Consultando"
         else -> "Pausa"
     }
@@ -157,9 +162,57 @@ fun ScannerScreen(viewModel: MainViewModel) {
         ) {
             CounterBox(title = "Creadas", count = totalCreated.toString(), modifier = Modifier.weight(1f))
             CounterBox(title = "Inválidas", count = invalidCount.toString(), modifier = Modifier.weight(1f))
-            CounterBox(title = "Válidas", count = validCount.toString(), modifier = Modifier.weight(1f))
+            CounterBox(
+                title = "Válidas",
+                count = validCount.toString(),
+                modifier = Modifier.weight(1f),
+                onClick = { showValidPhrasesDialog = true }
+            )
             CounterBox(title = "Con Saldo", count = balanceFoundCount.toString(), modifier = Modifier.weight(1f), isHighlight = true)
         }
+
+        if (showValidPhrasesDialog) {
+            AlertDialog(
+                onDismissRequest = { showValidPhrasesDialog = false },
+                title = { Text("Frases válidas (${validPhrases.size})") },
+                text = {
+                    Column(modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp).verticalScroll(rememberScrollState())) {
+                        if (validPhrases.isEmpty()) {
+                            Text("Aún no hay frases válidas generadas.")
+                        } else {
+                            validPhrases.takeLast(500).forEachIndexed { i, phrase ->
+                                Text(
+                                    text = "${validPhrases.size - 500 + i + 1}. $phrase",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.padding(vertical = 2.dp)
+                                )
+                            }
+                            if (validPhrases.size > 500) {
+                                Text("… mostrando las últimas 500 de ${validPhrases.size}", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        // Download as TXT will be wired via ViewModel
+                        viewModel.exportValidPhrasesToTxt()
+                        showValidPhrasesDialog = false
+                    }) {
+                        Icon(Icons.Default.Download, contentDescription = null)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Descargar TXT")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showValidPhrasesDialog = false }) {
+                        Text("Cerrar")
+                    }
+                }
+            )
+        }
+
 
         OutlinedTextField(
             value = passphrase,
@@ -279,9 +332,17 @@ fun ScannerScreen(viewModel: MainViewModel) {
 }
 
 @Composable
-fun CounterBox(title: String, count: String, modifier: Modifier = Modifier, isHighlight: Boolean = false) {
+fun CounterBox(
+    title: String,
+    count: String,
+    modifier: Modifier = Modifier,
+    isHighlight: Boolean = false,
+    onClick: (() -> Unit)? = null
+) {
     Card(
-        modifier = modifier,
+        modifier = modifier.then(
+            if (onClick != null) Modifier.clickable { onClick() } else Modifier
+        ),
         colors = CardDefaults.cardColors(
             containerColor = if (isHighlight) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
         )
@@ -301,3 +362,4 @@ fun CounterBox(title: String, count: String, modifier: Modifier = Modifier, isHi
         }
     }
 }
+

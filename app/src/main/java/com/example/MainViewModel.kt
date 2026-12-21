@@ -5,9 +5,11 @@ import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ActivityLogEntry
+import com.example.data.Bip39WordList
 import com.example.data.CryptoRecoveryEngine
 import com.example.data.WalletItem
 import com.example.data.NetworkActivityItem
+
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -69,8 +71,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val wallets: StateFlow<List<WalletItem>> = _wallets.asStateFlow()
 
     private val _validPhrases = MutableStateFlow<List<String>>(emptyList())
+    val validPhrases: StateFlow<List<String>> = _validPhrases.asStateFlow()
 
     // Search state
+
     private val _searchResults = MutableStateFlow<List<WalletItem>>(emptyList())
     val searchResults: StateFlow<List<WalletItem>> = _searchResults.asStateFlow()
 
@@ -241,4 +245,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearNetworkResults() {
         _networkActivity.update { null }
     }
+
+    /**
+     * Export current valid phrases to a TXT file in app external files dir.
+     * Returns the absolute path so UI can show it or share it.
+     */
+    fun exportValidPhrasesToTxt(): String? {
+        return try {
+            val ctx = getApplication<Application>()
+            val dir = ctx.getExternalFilesDir(null) ?: ctx.filesDir
+            val file = java.io.File(dir, "frases_validas_${System.currentTimeMillis()}.txt")
+            file.writeText(_validPhrases.value.joinToString("\n"))
+            file.absolutePath
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
+    }
+
+    fun importValidPhrases(phrases: List<String>) {
+        val cleaned = phrases.map { it.trim() }.filter { it.isNotBlank() && Bip39WordList.isValidMnemonic(it) }
+        val existing = _validPhrases.value.toSet()
+        val newOnes = cleaned.filter { it !in existing }
+        val duplicates = cleaned.filter { it in existing }
+        _validPhrases.update { (it + newOnes).distinct().takeLast(50_000) }
+        if (duplicates.isNotEmpty()) {
+            // Simple log notification of duplicates
+            engine.onLogUpdate(
+                ActivityLogEntry(
+                    java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date()),
+                    "DUP",
+                    "Se detectaron ${duplicates.size} frases duplicadas al importar",
+                    duplicates.take(3).joinToString(" | ")
+                )
+            )
+        }
+    }
 }
+
