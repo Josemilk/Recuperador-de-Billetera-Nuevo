@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Application
+import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ActivityLogEntry
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.BufferedReader
 import java.io.InputStreamReader
+
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     val engine = CryptoRecoveryEngine(application)
@@ -85,9 +87,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         engine.onLogUpdate = { log ->
             _activityLogs.update { listOf(log) + it.take(99) }
             if (log.type == "VALID") {
-                _validPhrases.update { it + log.details }
+                // Cap to avoid OOM on long runs (keep newest valid phrases)
+                _validPhrases.update { (it + log.details).takeLast(50_000) }
             }
         }
+
         engine.onStatsUpdate = {
             _cps.update { engine.combinationsPerSecond }
             _totalCreated.update { engine.totalCombinationsCreated }
@@ -153,13 +157,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _userWords.update { emptyList() }
     }
 
+    private fun startForegroundWork() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, RecoveryForegroundService::class.java).apply {
+            action = RecoveryForegroundService.ACTION_START
+        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            ctx.startForegroundService(intent)
+        } else {
+            ctx.startService(intent)
+        }
+    }
+
+    private fun stopForegroundWork() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, RecoveryForegroundService::class.java).apply {
+            action = RecoveryForegroundService.ACTION_STOP
+        }
+        ctx.startService(intent)
+    }
+
     fun toggleGeneration() {
         if (_isGenerating.value) {
             engine.pauseGeneration()
             _isGenerating.update { false }
+            if (!_isQuerying.value) stopForegroundWork()
         } else {
             engine.startGeneration(_userWords.value, _wordPack.value, _passphrase.value)
             _isGenerating.update { true }
+            startForegroundWork()
         }
     }
 
@@ -167,9 +193,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_isQuerying.value) {
             engine.pauseQuery()
             _isQuerying.update { false }
+            if (!_isGenerating.value) stopForegroundWork()
         } else {
             engine.startBlockchainQuery(_validPhrases.value, _passphrase.value)
             _isQuerying.update { true }
+            startForegroundWork()
         }
     }
 
@@ -177,6 +205,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         engine.stopAll()
         _isGenerating.update { false }
         _isQuerying.update { false }
+        stopForegroundWork()
     }
 
     fun resetAll() {
@@ -191,7 +220,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _queryProgress.update { "0 / 0" }
         _currentSequence.update { "" }
         _activityLogs.update { emptyList() }
+        stopForegroundWork()
     }
+
 
     fun search(query: String) {
         viewModelScope.launch(Dispatchers.IO) {

@@ -53,8 +53,11 @@ class CryptoRecoveryEngine(private val context: Context) {
     var combinationsPerSecond = 0
     var queryProgressText = "0 / 0"
     
-    private val generatedPhrasesSet = mutableSetOf<String>()
-    
+    // Scalable seen-phrases: store 64-bit hashes instead of full strings.
+    // Caps at ~2M entries to stay under ~50-60 MB even on mid-range devices.
+    private val generatedPhrasesHashes = mutableSetOf<Long>()
+    private val MAX_SEEN_HASHES = 2_000_000
+
     var onSequenceUpdate: (String) -> Unit = {}
     var onLogUpdate: (ActivityLogEntry) -> Unit = {}
     var onStatsUpdate: () -> Unit = {}
@@ -62,10 +65,13 @@ class CryptoRecoveryEngine(private val context: Context) {
 
     private var generationJob: Job? = null
     private var queryJob: Job? = null
+    // Resume support for blockchain query
+    private var lastQueryIndex = 0
 
     init {
         createNotificationChannel()
     }
+
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -121,14 +127,22 @@ class CryptoRecoveryEngine(private val context: Context) {
                     }
                 }
                 val phraseStr = phraseList.joinToString(" ")
+                val phraseHash = phraseStr.hashCode().toLong() xor (phraseStr.length.toLong() shl 32)
 
-                if (generatedPhrasesSet.contains(phraseStr)) {
+                if (generatedPhrasesHashes.contains(phraseHash)) {
                     skippedCount++
                     continue
                 }
-                generatedPhrasesSet.add(phraseStr)
+                // Cap memory usage for large-scale runs
+                if (generatedPhrasesHashes.size >= MAX_SEEN_HASHES) {
+                    // Drop oldest ~20% to keep generating without OOM
+                    val toRemove = generatedPhrasesHashes.take(MAX_SEEN_HASHES / 5)
+                    generatedPhrasesHashes.removeAll(toRemove.toSet())
+                }
+                generatedPhrasesHashes.add(phraseHash)
 
                 onSequenceUpdate(phraseStr)
+
 
                 // Full BIP-39 validation including checksum (real, not just wordlist)
                 val isValidBip39 = Bip39WordList.isValidMnemonic(phraseList)
@@ -167,12 +181,18 @@ class CryptoRecoveryEngine(private val context: Context) {
 
         val networks = listOf("Bitcoin", "Ethereum", "Bitcoin Cash", "Ethereum Classic", "Solana", "Arbitrum", "TRX", "USDT ERC-20", "USDT TRC-20")
         val totalValid = validPhrases.size
-        var currentIndex = 0
+        // Resume from last position instead of restarting from 0
+        var currentIndex = lastQueryIndex.coerceIn(0, totalValid)
 
         queryJob = CoroutineScope(Dispatchers.IO).launch {
-            for (phrase in validPhrases) {
-                if (!isQuerying) break
-                currentIndex++
+            for (i in currentIndex until totalValid) {
+                if (!isQuerying) {
+                    lastQueryIndex = i
+                    break
+                }
+                currentIndex = i + 1
+                lastQueryIndex = currentIndex
+                val phrase = validPhrases[i]
                 queryProgressText = "$currentIndex / $totalValid"
                 onStatsUpdate()
 
@@ -198,6 +218,7 @@ class CryptoRecoveryEngine(private val context: Context) {
                         onWalletFound(wallet)
                         sendPushNotification("¡Fondos Encontrados ($net)!", "Saldo: $balanceStr")
                     } else {
+
                         onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Consulta $net [$currentIndex/$totalValid]", "$address -> Saldo: 0.0 (Sin fondos)"))
                     }
                     delay(400)
@@ -229,9 +250,11 @@ class CryptoRecoveryEngine(private val context: Context) {
         skippedCount = 0L
         combinationsPerSecond = 0
         queryProgressText = "0 / 0"
-        generatedPhrasesSet.clear()
+        generatedPhrasesHashes.clear()
+        lastQueryIndex = 0
         onStatsUpdate()
     }
+
 
     /**
      * BIP-39 mnemonic + passphrase → 512-bit seed (PBKDF2-HMAC-SHA512, 2048 iterations).
