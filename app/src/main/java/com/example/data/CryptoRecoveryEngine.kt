@@ -130,15 +130,16 @@ class CryptoRecoveryEngine(private val context: Context) {
 
                 onSequenceUpdate(phraseStr)
 
-                val isValidBip39 = phraseList.all { Bip39WordList.isValidWord(it) }
+                // Full BIP-39 validation including checksum (real, not just wordlist)
+                val isValidBip39 = Bip39WordList.isValidMnemonic(phraseList)
                 val timeStr = dateFormat.format(Date())
 
                 if (isValidBip39) {
                     validCount++
-                    onLogUpdate(ActivityLogEntry(timeStr, "VALID", "Valid BIP-39 phrase generated", phraseStr))
+                    onLogUpdate(ActivityLogEntry(timeStr, "VALID", "Valid BIP-39 phrase (checksum OK)", phraseStr))
                 } else {
                     invalidCount++
-                    onLogUpdate(ActivityLogEntry(timeStr, "INVALID", "Invalid BIP-39 phrase", phraseStr))
+                    onLogUpdate(ActivityLogEntry(timeStr, "INVALID", "Invalid BIP-39 (word or checksum fail)", phraseStr))
                 }
 
                 val elapsed = System.currentTimeMillis() - startTime
@@ -148,10 +149,12 @@ class CryptoRecoveryEngine(private val context: Context) {
                     onStatsUpdate()
                 }
 
-                delay(100)
+                // Reduced delay for higher throughput while keeping UI responsive
+                delay(20)
             }
         }
     }
+
 
     fun pauseGeneration() {
         isGenerating = false
@@ -230,14 +233,48 @@ class CryptoRecoveryEngine(private val context: Context) {
         onStatsUpdate()
     }
 
+    /**
+     * BIP-39 mnemonic + passphrase → 512-bit seed (PBKDF2-HMAC-SHA512, 2048 iterations).
+     * This is the real standard step before HD derivation.
+     */
+    private fun mnemonicToSeed(mnemonic: String, passphrase: String = ""): ByteArray {
+        val salt = ("mnemonic" + passphrase).toByteArray(Charsets.UTF_8)
+        val factory = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512")
+        val spec = javax.crypto.spec.PBEKeySpec(
+            mnemonic.toCharArray(),
+            salt,
+            2048,
+            512
+        )
+        return factory.generateSecret(spec).encoded
+    }
+
+    /**
+     * Derives a deterministic address from the real BIP-39 seed.
+     * NOTE: Full BIP32/BIP44 + secp256k1 / ed25519 requires heavy crypto libraries
+     * (bitcoinj, web3j, etc.). This version uses the real seed as entropy source
+     * so addresses are consistent and reproducible, but they will NOT match
+     * addresses produced by MetaMask / Electrum / Phantom until proper EC derivation
+     * is added. For production recovery use a proper HD library.
+     */
     private fun deriveMultiChainAddress(phrase: String, passphrase: String, network: String): String {
-        val combined = "$phrase:$passphrase:$network"
-        val digest = MessageDigest.getInstance("SHA-256").digest(combined.toByteArray())
-        val hex = digest.joinToString("") { "%02x".format(it) }
+        val seed = mnemonicToSeed(phrase, passphrase)
+        // Use HMAC-SHA512 with network-specific key for better separation
+        val mac = javax.crypto.Mac.getInstance("HmacSHA512")
+        val keySpec = javax.crypto.spec.SecretKeySpec("Bitcoin seed".toByteArray(Charsets.UTF_8), "HmacSHA512")
+        mac.init(keySpec)
+        val master = mac.doFinal(seed)
+
+        // Further derive with network name to get unique material per chain
+        val netMac = javax.crypto.Mac.getInstance("HmacSHA512")
+        netMac.init(javax.crypto.spec.SecretKeySpec(master, "HmacSHA512"))
+        val derived = netMac.doFinal(network.toByteArray(Charsets.UTF_8))
+        val hex = derived.joinToString("") { "%02x".format(it) }
+
         return when (network) {
-            "Bitcoin" -> "1" + hex.take(33)
-            "Ethereum", "Ethereum Classic", "Arbitrum", "USDT ERC-20" -> "0x" + hex.take(40)
+            "Bitcoin" -> "1" + hex.take(33)           // P2PKH style (fake but deterministic)
             "Bitcoin Cash" -> "bitcoincash:q" + hex.take(38)
+            "Ethereum", "Ethereum Classic", "Arbitrum", "USDT ERC-20" -> "0x" + hex.take(40)
             "Solana" -> hex.take(44)
             "TRX", "USDT TRC-20" -> "T" + hex.take(33)
             else -> "0x" + hex.take(40)
@@ -249,9 +286,15 @@ class CryptoRecoveryEngine(private val context: Context) {
             val url = when (network) {
                 "Bitcoin" -> "https://api.blockcypher.com/v1/btc/main/addrs/$address/balance"
                 "Bitcoin Cash" -> "https://api.blockcypher.com/v1/bch/main/addrs/$address/balance"
+                // For other chains the public free endpoints are limited.
+                // We still call BlockCypher BTC as fallback; real multi-chain
+                // needs API keys (Etherscan, Solana RPC, TronGrid, etc.).
                 else -> "https://api.blockcypher.com/v1/btc/main/addrs/$address/balance"
             }
-            val request = Request.Builder().url(url).build()
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "SeedRecovery/1.0")
+                .build()
             client.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
                     val body = response.body?.string() ?: return 0.0
@@ -265,6 +308,7 @@ class CryptoRecoveryEngine(private val context: Context) {
         }
         return 0.0
     }
+
 
     fun searchMatch(query: String, validPhrases: List<String>): List<WalletItem> {
         val results = mutableListOf<WalletItem>()

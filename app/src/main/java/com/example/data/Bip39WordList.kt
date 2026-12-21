@@ -210,4 +210,53 @@ object Bip39WordList {
     fun isValidWord(word: String): Boolean {
         return words.contains(word.trim().lowercase())
     }
+
+    /**
+     * Full BIP-39 validation including checksum.
+     * Supports 12, 15, 18, 21, 24 word mnemonics.
+     */
+    fun isValidMnemonic(mnemonic: List<String>): Boolean {
+        if (mnemonic.size !in listOf(12, 15, 18, 21, 24)) return false
+        val normalized = mnemonic.map { it.trim().lowercase() }
+        if (!normalized.all { isValidWord(it) }) return false
+
+        // Build index list
+        val indices = normalized.map { words.indexOf(it) }
+        if (indices.any { it < 0 }) return false
+
+        // Convert to bit string (11 bits per word)
+        val bits = StringBuilder()
+        for (idx in indices) {
+            bits.append(idx.toString(2).padStart(11, '0'))
+        }
+
+        val totalBits = bits.length
+        val checksumBits = totalBits / 33          // CS = ENT / 32
+        val entropyBits = totalBits - checksumBits
+
+        val entropyBitStr = bits.substring(0, entropyBits)
+        val checksumBitStr = bits.substring(entropyBits)
+
+        // Convert entropy bits to bytes
+        val entropyBytes = ByteArray(entropyBits / 8)
+        for (i in entropyBytes.indices) {
+            val byteBits = entropyBitStr.substring(i * 8, (i + 1) * 8)
+            entropyBytes[i] = byteBits.toInt(2).toByte()
+        }
+
+        // SHA-256 of entropy
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(entropyBytes)
+        val hashBits = hash.joinToString("") { b ->
+            (b.toInt() and 0xFF).toString(2).padStart(8, '0')
+        }
+
+        val expectedChecksum = hashBits.substring(0, checksumBits)
+        return expectedChecksum == checksumBitStr
+    }
+
+    fun isValidMnemonic(phrase: String): Boolean {
+        val words = phrase.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        return isValidMnemonic(words)
+    }
 }
+
