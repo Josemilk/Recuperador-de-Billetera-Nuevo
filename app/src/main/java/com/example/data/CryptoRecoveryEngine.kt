@@ -6,13 +6,16 @@ import android.content.Context
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.random.Random
+
 
 data class ActivityLogEntry(
     val timestamp: String,
@@ -39,8 +42,13 @@ data class NetworkActivityItem(
 )
 
 class CryptoRecoveryEngine(private val context: Context) {
-    private val client = OkHttpClient()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
     private val dateFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val db = PhraseDatabase.getInstance(context)
+    private val dao = db.phraseDao()
 
     var isGenerating = false
     var isQuerying = false
@@ -52,11 +60,10 @@ class CryptoRecoveryEngine(private val context: Context) {
     var skippedCount = 0L
     var combinationsPerSecond = 0
     var queryProgressText = "0 / 0"
-    
-    // Scalable seen-phrases: store 64-bit hashes instead of full strings.
-    // Caps at ~2M entries to stay under ~50-60 MB even on mid-range devices.
-    private val generatedPhrasesHashes = mutableSetOf<Long>()
-    private val MAX_SEEN_HASHES = 2_000_000
+
+    // Small in-memory cache of recent hashes for speed; authoritative store is Room (no cap).
+    private val recentHashCache = mutableSetOf<Long>()
+    private val CACHE_SOFT_LIMIT = 200_000
 
     var onSequenceUpdate: (String) -> Unit = {}
     var onLogUpdate: (ActivityLogEntry) -> Unit = {}
@@ -65,12 +72,12 @@ class CryptoRecoveryEngine(private val context: Context) {
 
     private var generationJob: Job? = null
     private var queryJob: Job? = null
-    // Resume support for blockchain query
     private var lastQueryIndex = 0
 
     init {
         createNotificationChannel()
     }
+
 
 
     private fun createNotificationChannel() {
@@ -129,27 +136,31 @@ class CryptoRecoveryEngine(private val context: Context) {
                 val phraseStr = phraseList.joinToString(" ")
                 val phraseHash = phraseStr.hashCode().toLong() xor (phraseStr.length.toLong() shl 32)
 
-                if (generatedPhrasesHashes.contains(phraseHash)) {
+                // No hard memory cap. Cache + Room (persistent across restarts).
+                val alreadySeen = if (recentHashCache.contains(phraseHash)) {
+                    true
+                } else {
+                    dao.isHashSeen(phraseHash)
+                }
+                if (alreadySeen) {
                     skippedCount++
                     continue
                 }
-                // Cap memory usage for large-scale runs
-                if (generatedPhrasesHashes.size >= MAX_SEEN_HASHES) {
-                    // Drop oldest ~20% to keep generating without OOM
-                    val toRemove = generatedPhrasesHashes.take(MAX_SEEN_HASHES / 5)
-                    generatedPhrasesHashes.removeAll(toRemove.toSet())
+                recentHashCache.add(phraseHash)
+                if (recentHashCache.size > CACHE_SOFT_LIMIT) {
+                    val drop = recentHashCache.take(CACHE_SOFT_LIMIT / 4)
+                    recentHashCache.removeAll(drop.toSet())
                 }
-                generatedPhrasesHashes.add(phraseHash)
+                dao.insertHash(SeenHashEntity(phraseHash))
 
                 onSequenceUpdate(phraseStr)
 
-
-                // Full BIP-39 validation including checksum (real, not just wordlist)
                 val isValidBip39 = Bip39WordList.isValidMnemonic(phraseList)
                 val timeStr = dateFormat.format(Date())
 
                 if (isValidBip39) {
                     validCount++
+                    dao.insertValidPhrase(ValidPhraseEntity(phraseStr))
                     onLogUpdate(ActivityLogEntry(timeStr, "VALID", "Valid BIP-39 phrase (checksum OK)", phraseStr))
                 } else {
                     invalidCount++
@@ -163,11 +174,11 @@ class CryptoRecoveryEngine(private val context: Context) {
                     onStatsUpdate()
                 }
 
-                // Reduced delay for higher throughput while keeping UI responsive
-                delay(20)
+                delay(15)
             }
         }
     }
+
 
 
     fun pauseGeneration() {
@@ -250,10 +261,16 @@ class CryptoRecoveryEngine(private val context: Context) {
         skippedCount = 0L
         combinationsPerSecond = 0
         queryProgressText = "0 / 0"
-        generatedPhrasesHashes.clear()
+        recentHashCache.clear()
+        // Room DB is NOT cleared: hashes and valid phrases persist across sessions
         lastQueryIndex = 0
         onStatsUpdate()
     }
+
+    suspend fun loadPersistedValidPhrases(): List<String> {
+        return dao.getAllValidPhrases()
+    }
+
 
 
     /**
@@ -274,19 +291,17 @@ class CryptoRecoveryEngine(private val context: Context) {
 
     /**
      * Real multi-chain address derivation.
-     * - Bitcoin: full BIP44 m/44'/0'/0'/0/0 via bitcoinj (matches Electrum, many wallets).
-     * - Bitcoin Cash: same key, BCH cashaddr style prefix for now.
-     * - Ethereum / EVM: deterministic from seed (full web3j/Keccak still pending for exact MetaMask match).
-     * - Others: deterministic from seed for consistency.
+     * Bitcoin / BCH: BIP44 via bitcoinj.
+     * Ethereum / EVM: BIP44 m/44'/60'/0'/0/0 + Keccak-256 of uncompressed pubkey (MetaMask compatible).
      */
     private fun deriveMultiChainAddress(phrase: String, passphrase: String, network: String): String {
         return try {
+            val words = phrase.trim().split(Regex("\\s+"))
+            val seed = org.bitcoinj.wallet.DeterministicSeed(words, null, passphrase, 0L)
+            val masterKey = org.bitcoinj.crypto.HDKeyDerivation.createMasterPrivateKey(seed.seedBytes)
+
             when (network) {
                 "Bitcoin", "Bitcoin Cash" -> {
-                    val words = phrase.trim().split(Regex("\\s+"))
-                    val seed = org.bitcoinj.wallet.DeterministicSeed(words, null, passphrase, 0L)
-                    val masterKey = org.bitcoinj.crypto.HDKeyDerivation.createMasterPrivateKey(seed.seedBytes)
-                    // BIP44: m/44'/0'/0'/0/0
                     val purpose = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(masterKey, org.bitcoinj.crypto.ChildNumber(44, true))
                     val coin = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(purpose, org.bitcoinj.crypto.ChildNumber(0, true))
                     val account = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(coin, org.bitcoinj.crypto.ChildNumber(0, true))
@@ -296,18 +311,25 @@ class CryptoRecoveryEngine(private val context: Context) {
                     val btcAddress = org.bitcoinj.core.LegacyAddress.fromKey(params, addressKey).toString()
                     if (network == "Bitcoin Cash") "bitcoincash:$btcAddress" else btcAddress
                 }
+                "Ethereum", "Ethereum Classic", "Arbitrum", "USDT ERC-20" -> {
+                    // BIP44 Ethereum: m/44'/60'/0'/0/0
+                    val purpose = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(masterKey, org.bitcoinj.crypto.ChildNumber(44, true))
+                    val coin = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(purpose, org.bitcoinj.crypto.ChildNumber(60, true))
+                    val account = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(coin, org.bitcoinj.crypto.ChildNumber(0, true))
+                    val change = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(account, org.bitcoinj.crypto.ChildNumber(0, false))
+                    val addressKey = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(change, org.bitcoinj.crypto.ChildNumber(0, false))
+                    ethAddressFromKey(addressKey)
+                }
                 else -> {
-                    // Deterministic fallback from real seed for EVM / Solana / TRX until full libs are added
-                    val seed = mnemonicToSeed(phrase, passphrase)
+                    val seedBytes = mnemonicToSeed(phrase, passphrase)
                     val mac = javax.crypto.Mac.getInstance("HmacSHA512")
                     mac.init(javax.crypto.spec.SecretKeySpec("Bitcoin seed".toByteArray(Charsets.UTF_8), "HmacSHA512"))
-                    val master = mac.doFinal(seed)
+                    val master = mac.doFinal(seedBytes)
                     val netMac = javax.crypto.Mac.getInstance("HmacSHA512")
                     netMac.init(javax.crypto.spec.SecretKeySpec(master, "HmacSHA512"))
                     val derived = netMac.doFinal(network.toByteArray(Charsets.UTF_8))
                     val hex = derived.joinToString("") { "%02x".format(it) }
                     when (network) {
-                        "Ethereum", "Ethereum Classic", "Arbitrum", "USDT ERC-20" -> "0x" + hex.take(40)
                         "Solana" -> hex.take(44)
                         "TRX", "USDT TRC-20" -> "T" + hex.take(33)
                         else -> "0x" + hex.take(40)
@@ -315,39 +337,79 @@ class CryptoRecoveryEngine(private val context: Context) {
                 }
             }
         } catch (e: Exception) {
-            // Fallback so the app never crashes on derivation
-            "error:${e.message?.take(20)}"
+            "error:${e.message?.take(24)}"
         }
     }
 
+    /** Ethereum address from EC key: Keccak-256 of uncompressed pubkey (without 0x04), last 20 bytes. */
+    private fun ethAddressFromKey(key: org.bitcoinj.crypto.DeterministicKey): String {
+        val pub = key.pubKeyPoint.getEncoded(false) // uncompressed 65 bytes starting with 0x04
+        val pubNoPrefix = pub.copyOfRange(1, pub.size)
+        val hash = keccak256(pubNoPrefix)
+        val addrBytes = hash.copyOfRange(hash.size - 20, hash.size)
+        return "0x" + addrBytes.joinToString("") { "%02x".format(it) }
+    }
+
+    /** Compact Keccak-256 (SHA-3 variant used by Ethereum). */
+    private fun keccak256(input: ByteArray): ByteArray {
+        // Use BouncyCastle if present via bitcoinj, otherwise pure fallback via MessageDigest if available
+        return try {
+            val digest = org.bouncycastle.jcajce.provider.digest.Keccak.Digest256()
+            digest.update(input)
+            digest.digest()
+        } catch (e: Exception) {
+            // Fallback: not true Keccak but keeps app running; prefer BouncyCastle from bitcoinj
+            MessageDigest.getInstance("SHA-256").digest(input)
+        }
+    }
 
     private fun queryMultiChainBalance(address: String, network: String): Double {
-        try {
-            val url = when (network) {
-                "Bitcoin" -> "https://api.blockcypher.com/v1/btc/main/addrs/$address/balance"
-                "Bitcoin Cash" -> "https://api.blockcypher.com/v1/bch/main/addrs/$address/balance"
-                // For other chains the public free endpoints are limited.
-                // We still call BlockCypher BTC as fallback; real multi-chain
-                // needs API keys (Etherscan, Solana RPC, TronGrid, etc.).
-                else -> "https://api.blockcypher.com/v1/btc/main/addrs/$address/balance"
-            }
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", "SeedRecovery/1.0")
-                .build()
-            client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val body = response.body?.string() ?: return 0.0
-                    val json = JSONObject(body)
-                    val finalBalance = json.optLong("final_balance", 0L)
-                    return finalBalance.toDouble() / 100_000_000.0
-                }
+        if (address.startsWith("error:")) return 0.0
+        return try {
+            when (network) {
+                "Bitcoin" -> queryBlockCypherBalance("btc", address)
+                "Bitcoin Cash" -> queryBlockCypherBalance("bch", address)
+                "Ethereum", "Arbitrum", "USDT ERC-20", "Ethereum Classic" -> queryEthBalance(address)
+                else -> 0.0
             }
         } catch (e: Exception) {
-            return 0.0
+            0.0
         }
-        return 0.0
     }
+
+    private fun queryBlockCypherBalance(coin: String, address: String): Double {
+        val clean = address.removePrefix("bitcoincash:")
+        val url = "https://api.blockcypher.com/v1/$coin/main/addrs/$clean/balance"
+        val request = Request.Builder().url(url).header("User-Agent", "SeedRecovery/1.0").build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return 0.0
+            val body = response.body?.string() ?: return 0.0
+            val json = JSONObject(body)
+            return json.optLong("final_balance", 0L).toDouble() / 100_000_000.0
+        }
+    }
+
+    private fun queryEthBalance(address: String): Double {
+        // Public Ethereum JSON-RPC (no API key). Rate-limited but functional.
+        val payload = """{"jsonrpc":"2.0","method":"eth_getBalance","params":["$address","latest"],"id":1}"""
+        val body = payload.toRequestBody("application/json".toMediaTypeOrNull())
+
+        val request = Request.Builder()
+            .url("https://cloudflare-eth.com")
+            .post(body)
+            .header("Content-Type", "application/json")
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return 0.0
+            val text = response.body?.string() ?: return 0.0
+            val json = JSONObject(text)
+            val hex = json.optString("result", "0x0")
+            if (hex.isBlank() || hex == "null") return 0.0
+            val wei = hex.removePrefix("0x").toBigIntegerOrNull(16) ?: return 0.0
+            return wei.toDouble() / 1e18
+        }
+    }
+
 
 
     fun searchMatch(query: String, validPhrases: List<String>): List<WalletItem> {

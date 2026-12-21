@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -13,15 +15,18 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.MainViewModel
-
+import java.io.BufferedReader
+import java.io.InputStreamReader
 
 @Composable
 fun ScannerScreen(viewModel: MainViewModel) {
+
     val cps by viewModel.cps.collectAsState()
     val isGenerating by viewModel.isGenerating.collectAsState()
     val isQuerying by viewModel.isQuerying.collectAsState()
@@ -39,9 +44,32 @@ fun ScannerScreen(viewModel: MainViewModel) {
 
     val scrollState = rememberScrollState()
     var showValidPhrasesDialog by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val lines = mutableListOf<String>()
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    BufferedReader(InputStreamReader(stream)).use { reader ->
+                        reader.lineSequence().forEach { line ->
+                            val t = line.trim()
+                            if (t.isNotBlank()) lines.add(t)
+                        }
+                    }
+                }
+                if (lines.isNotEmpty()) {
+                    viewModel.importValidPhrases(lines)
+                }
+            } catch (_: Exception) { }
+        }
+    }
 
     val statusButtonText = when {
         isGenerating -> "Activo"
+
 
         isQuerying -> "Consultando"
         else -> "Pausa"
@@ -195,14 +223,22 @@ fun ScannerScreen(viewModel: MainViewModel) {
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = {
-                        // Download as TXT will be wired via ViewModel
-                        viewModel.exportValidPhrasesToTxt()
-                        showValidPhrasesDialog = false
-                    }) {
-                        Icon(Icons.Default.Download, contentDescription = null)
-                        Spacer(Modifier.width(4.dp))
-                        Text("Descargar TXT")
+                    Row {
+                        TextButton(onClick = {
+                            importLauncher.launch("text/*")
+                        }) {
+                            Icon(Icons.Default.UploadFile, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Subir pack")
+                        }
+                        TextButton(onClick = {
+                            viewModel.exportValidPhrasesToTxt()
+                            showValidPhrasesDialog = false
+                        }) {
+                            Icon(Icons.Default.Download, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Descargar TXT")
+                        }
                     }
                 },
                 dismissButton = {
@@ -210,6 +246,7 @@ fun ScannerScreen(viewModel: MainViewModel) {
                         Text("Cerrar")
                     }
                 }
+
             )
         }
 
