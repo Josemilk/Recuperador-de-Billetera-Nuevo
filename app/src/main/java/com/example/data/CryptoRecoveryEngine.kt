@@ -271,6 +271,11 @@ class CryptoRecoveryEngine(private val context: Context) {
         return dao.getAllValidPhrases()
     }
 
+    suspend fun persistValidPhrase(phrase: String) {
+        dao.insertValidPhrase(ValidPhraseEntity(phrase))
+    }
+
+
 
 
     /**
@@ -363,13 +368,40 @@ class CryptoRecoveryEngine(private val context: Context) {
         }
     }
 
+    // Per-network rate limiting (ms between requests). Public RPCs ban aggressive clients.
+    private val lastRequestMs = mutableMapOf<String, Long>()
+    private val minIntervalMs = mapOf(
+        "Bitcoin" to 400L,
+        "Bitcoin Cash" to 400L,
+        "Ethereum" to 250L,
+        "Ethereum Classic" to 300L,
+        "Arbitrum" to 300L,
+        "USDT ERC-20" to 300L,
+        "Solana" to 200L,
+        "TRX" to 350L,
+        "USDT TRC-20" to 350L
+    )
+
+    private fun respectRateLimit(network: String) {
+        val minGap = minIntervalMs[network] ?: 300L
+        val last = lastRequestMs[network] ?: 0L
+        val wait = minGap - (System.currentTimeMillis() - last)
+        if (wait > 0) {
+            try { Thread.sleep(wait) } catch (_: InterruptedException) { }
+        }
+        lastRequestMs[network] = System.currentTimeMillis()
+    }
+
     private fun queryMultiChainBalance(address: String, network: String): Double {
         if (address.startsWith("error:")) return 0.0
         return try {
+            respectRateLimit(network)
             when (network) {
                 "Bitcoin" -> queryBlockCypherBalance("btc", address)
                 "Bitcoin Cash" -> queryBlockCypherBalance("bch", address)
                 "Ethereum", "Arbitrum", "USDT ERC-20", "Ethereum Classic" -> queryEthBalance(address)
+                "Solana" -> querySolanaBalance(address)
+                "TRX", "USDT TRC-20" -> queryTrxBalance(address)
                 else -> 0.0
             }
         } catch (e: Exception) {
@@ -382,6 +414,10 @@ class CryptoRecoveryEngine(private val context: Context) {
         val url = "https://api.blockcypher.com/v1/$coin/main/addrs/$clean/balance"
         val request = Request.Builder().url(url).header("User-Agent", "SeedRecovery/1.0").build()
         client.newCall(request).execute().use { response ->
+            if (response.code == 429) {
+                Thread.sleep(2000)
+                return 0.0
+            }
             if (!response.isSuccessful) return 0.0
             val body = response.body?.string() ?: return 0.0
             val json = JSONObject(body)
@@ -390,25 +426,104 @@ class CryptoRecoveryEngine(private val context: Context) {
     }
 
     private fun queryEthBalance(address: String): Double {
-        // Public Ethereum JSON-RPC (no API key). Rate-limited but functional.
         val payload = """{"jsonrpc":"2.0","method":"eth_getBalance","params":["$address","latest"],"id":1}"""
         val body = payload.toRequestBody("application/json".toMediaTypeOrNull())
-
-        val request = Request.Builder()
-            .url("https://cloudflare-eth.com")
-            .post(body)
-            .header("Content-Type", "application/json")
-            .build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return 0.0
-            val text = response.body?.string() ?: return 0.0
-            val json = JSONObject(text)
-            val hex = json.optString("result", "0x0")
-            if (hex.isBlank() || hex == "null") return 0.0
-            val wei = hex.removePrefix("0x").toBigIntegerOrNull(16) ?: return 0.0
-            return wei.toDouble() / 1e18
+        val endpoints = listOf(
+            "https://cloudflare-eth.com",
+            "https://rpc.ankr.com/eth",
+            "https://ethereum.publicnode.com"
+        )
+        for (endpoint in endpoints) {
+            try {
+                val request = Request.Builder()
+                    .url(endpoint)
+                    .post(body)
+                    .header("Content-Type", "application/json")
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (response.code == 429) {
+                        Thread.sleep(1500)
+                        return@use
+                    }
+                    if (!response.isSuccessful) return@use
+                    val text = response.body?.string() ?: return@use
+                    val json = JSONObject(text)
+                    val hex = json.optString("result", "0x0")
+                    if (hex.isBlank() || hex == "null") return@use
+                    val wei = hex.removePrefix("0x").toBigIntegerOrNull(16) ?: return@use
+                    return wei.toDouble() / 1e18
+                }
+            } catch (_: Exception) { }
         }
+        return 0.0
     }
+
+    /** Solana public RPC: getBalance (lamports → SOL). */
+    private fun querySolanaBalance(address: String): Double {
+        val payload = """{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["$address"]}"""
+        val body = payload.toRequestBody("application/json".toMediaTypeOrNull())
+        val endpoints = listOf(
+            "https://api.mainnet-beta.solana.com",
+            "https://rpc.ankr.com/solana",
+            "https://solana-rpc.publicnode.com"
+        )
+        for (endpoint in endpoints) {
+            try {
+                val request = Request.Builder()
+                    .url(endpoint)
+                    .post(body)
+                    .header("Content-Type", "application/json")
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (response.code == 429) {
+                        Thread.sleep(1500)
+                        return@use
+                    }
+                    if (!response.isSuccessful) return@use
+                    val text = response.body?.string() ?: return@use
+                    val json = JSONObject(text)
+                    val result = json.optJSONObject("result") ?: return@use
+                    val lamports = result.optLong("value", 0L)
+                    return lamports.toDouble() / 1_000_000_000.0
+                }
+            } catch (_: Exception) { }
+        }
+        return 0.0
+    }
+
+    /** TRON public API (TronGrid): account balance in sun → TRX. */
+    private fun queryTrxBalance(address: String): Double {
+        val endpoints = listOf(
+            "https://api.trongrid.io/v1/accounts/$address",
+            "https://api.tronstack.io/v1/accounts/$address"
+        )
+        for (url in endpoints) {
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "SeedRecovery/1.0")
+                    .header("Accept", "application/json")
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (response.code == 429) {
+                        Thread.sleep(2000)
+                        return@use
+                    }
+                    if (!response.isSuccessful) return@use
+                    val text = response.body?.string() ?: return@use
+                    val json = JSONObject(text)
+                    val data = json.optJSONArray("data")
+                    if (data != null && data.length() > 0) {
+                        val acc = data.getJSONObject(0)
+                        val sun = acc.optLong("balance", 0L)
+                        return sun.toDouble() / 1_000_000.0
+                    }
+                }
+            } catch (_: Exception) { }
+        }
+        return 0.0
+    }
+
 
 
 

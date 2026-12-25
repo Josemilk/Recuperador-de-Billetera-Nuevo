@@ -7,8 +7,10 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ActivityLogEntry
 import com.example.data.Bip39WordList
 import com.example.data.CryptoRecoveryEngine
-import com.example.data.WalletItem
 import com.example.data.NetworkActivityItem
+import com.example.data.PhraseDatabase
+import com.example.data.WalletItem
+
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -73,7 +75,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _validPhrases = MutableStateFlow<List<String>>(emptyList())
     val validPhrases: StateFlow<List<String>> = _validPhrases.asStateFlow()
 
+    /** Duplicates detected when importing a pack: phrase that was already present. */
+    private val _duplicatePhrases = MutableStateFlow<List<String>>(emptyList())
+    val duplicatePhrases: StateFlow<List<String>> = _duplicatePhrases.asStateFlow()
+
     // Search state
+
 
     private val _searchResults = MutableStateFlow<List<WalletItem>>(emptyList())
     val searchResults: StateFlow<List<WalletItem>> = _searchResults.asStateFlow()
@@ -276,17 +283,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importValidPhrases(phrases: List<String>) {
         viewModelScope.launch(Dispatchers.IO) {
-            val cleaned = phrases.map { it.trim() }.filter { it.isNotBlank() && Bip39WordList.isValidMnemonic(it) }
-            val existing = _validPhrases.value.toSet()
+            val cleaned = phrases
+                .map { it.trim().lowercase().replace(Regex("\\s+"), " ") }
+                .filter { it.isNotBlank() && Bip39WordList.isValidMnemonic(it) }
+                .distinct()
+
+            val existing = _validPhrases.value.map { it.trim().lowercase() }.toSet()
             val newOnes = cleaned.filter { it !in existing }
             val duplicates = cleaned.filter { it in existing }
+
+            // Add only new phrases and persist to Room
             for (p in newOnes) {
                 try {
-                    engine.let { /* insert via dao path already used by generation */ }
+                    engine.persistValidPhrase(p)
                 } catch (_: Exception) { }
-            }
-            // Persist new ones through engine's Room path by re-using VALID log path
-            for (p in newOnes) {
                 engine.onLogUpdate(
                     ActivityLogEntry(
                         java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date()),
@@ -296,7 +306,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
             }
+
+
+            // Track duplicates for UI (shown under original, marked, deletable)
             if (duplicates.isNotEmpty()) {
+                _duplicatePhrases.update { (it + duplicates).distinct() }
                 engine.onLogUpdate(
                     ActivityLogEntry(
                         java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date()),
@@ -308,6 +322,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
+    /** Remove a duplicate marker from the list (does not delete the original valid phrase). */
+    fun removeDuplicatePhrase(phrase: String) {
+        _duplicatePhrases.update { list -> list.filter { it != phrase } }
+    }
+
+    /** Remove a valid phrase from working list and Room. */
+    fun removeValidPhrase(phrase: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                PhraseDatabase.getInstance(getApplication()).phraseDao().deleteValidPhrase(phrase)
+            } catch (_: Exception) { }
+            _validPhrases.update { list -> list.filter { it != phrase } }
+            _duplicatePhrases.update { list -> list.filter { it != phrase } }
+        }
+    }
+
+    fun clearDuplicates() {
+        _duplicatePhrases.update { emptyList() }
+    }
 }
+
 
 

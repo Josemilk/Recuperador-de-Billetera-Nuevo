@@ -19,3 +19,16 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# bitcoinj / BouncyCastle
+-keep class org.bitcoinj.** { *; }
+-keep class org.bouncycastle.** { *; }
+-dontwarn org.bitcoinj.**
+-dontwarn org.bouncycastle.**
+-dontwarn com.google.protobuf.**
+
+# Room
+-keep class * extends androidx.room.RoomDatabase
+-keep @androidx.room.Entity class *
+-dontwarn androidx.room.paging.**
+

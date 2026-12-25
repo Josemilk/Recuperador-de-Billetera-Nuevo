@@ -41,6 +41,7 @@ fun ScannerScreen(viewModel: MainViewModel) {
     val passphrase by viewModel.passphrase.collectAsState()
     val wordPack by viewModel.wordPack.collectAsState()
     val validPhrases by viewModel.validPhrases.collectAsState()
+    val duplicatePhrases by viewModel.duplicatePhrases.collectAsState()
 
     val scrollState = rememberScrollState()
     var showValidPhrasesDialog by remember { mutableStateOf(false) }
@@ -53,6 +54,7 @@ fun ScannerScreen(viewModel: MainViewModel) {
             try {
                 val lines = mutableListOf<String>()
                 context.contentResolver.openInputStream(uri)?.use { stream ->
+
                     BufferedReader(InputStreamReader(stream)).use { reader ->
                         reader.lineSequence().forEach { line ->
                             val t = line.trim()
@@ -200,28 +202,112 @@ fun ScannerScreen(viewModel: MainViewModel) {
         }
 
         if (showValidPhrasesDialog) {
+            val dupSet = duplicatePhrases.toSet()
             AlertDialog(
                 onDismissRequest = { showValidPhrasesDialog = false },
-                title = { Text("Frases válidas (${validPhrases.size})") },
+                title = {
+                    Text(
+                        "Frases válidas (${validPhrases.size})" +
+                            if (duplicatePhrases.isNotEmpty()) " · ${duplicatePhrases.size} repetidas" else ""
+                    )
+                },
                 text = {
-                    Column(modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp).verticalScroll(rememberScrollState())) {
-                        if (validPhrases.isEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        if (validPhrases.isEmpty() && duplicatePhrases.isEmpty()) {
                             Text("Aún no hay frases válidas generadas.")
                         } else {
-                            validPhrases.takeLast(500).forEachIndexed { i, phrase ->
-                                Text(
-                                    text = "${validPhrases.size - 500 + i + 1}. $phrase",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    modifier = Modifier.padding(vertical = 2.dp)
-                                )
+                            val display = validPhrases.takeLast(400)
+                            display.forEachIndexed { i, phrase ->
+                                val globalIndex = validPhrases.size - display.size + i + 1
+                                // Original phrase
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "$globalIndex. $phrase",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                // If this phrase was also in the imported pack as duplicate, show under it
+                                if (phrase.lowercase() in dupSet.map { it.lowercase() }.toSet()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 16.dp, top = 0.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "↳ REPETIDA: $phrase",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(
+                                            onClick = { viewModel.removeDuplicatePhrase(phrase) },
+                                            modifier = Modifier.size(36.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Delete,
+                                                contentDescription = "Eliminar repetida",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                            if (validPhrases.size > 500) {
-                                Text("… mostrando las últimas 500 de ${validPhrases.size}", style = MaterialTheme.typography.labelSmall)
+                            // Duplicates that might not be in the last 400 display window
+                            val shown = display.map { it.lowercase() }.toSet()
+                            duplicatePhrases
+                                .filter { it.lowercase() !in shown }
+                                .forEach { phrase ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 2.dp, horizontal = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "↳ REPETIDA: $phrase",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(
+                                            onClick = { viewModel.removeDuplicatePhrase(phrase) },
+                                            modifier = Modifier.size(36.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Delete,
+                                                contentDescription = "Eliminar repetida",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            if (validPhrases.size > 400) {
+                                Text(
+                                    "… mostrando las últimas 400 de ${validPhrases.size}",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
                             }
                         }
                     }
                 },
+
                 confirmButton = {
                     Row {
                         TextButton(onClick = {
