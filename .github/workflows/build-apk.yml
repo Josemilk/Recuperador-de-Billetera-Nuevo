@@ -1,0 +1,153 @@
+# Compila la APK de Seed Recovery (debug + release firmada)
+# Firma fija esperada del certificado de release:
+#   SHA-1:   69:15:5C:1F:5D:D1:3B:90:16:01:A1:D6:20:39:97:4C:71:DA:D9:87
+#   SHA-256: 13:1A:C8:4A:42:40:B0:AD:92:1C:A7:00:F0:DB:D9:98:4B:75:54:FB:99:F4:0F:96:C9:7F:08:E9:5C:AC:95:2A
+#
+# Secrets requeridos para release firmada (Settings → Secrets and variables → Actions):
+#   KEYSTORE_BASE64  → contenido del .jks/.keystore en base64
+#   STORE_PASSWORD   → password del keystore
+#   KEY_PASSWORD     → password de la key (alias: upload)
+#   KEY_ALIAS        → opcional, default "upload"
+#
+# Generar KEYSTORE_BASE64:
+#   base64 -w0 my-upload-key.jks > keystore.b64
+
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  EXPECTED_SHA1: "69:15:5C:1F:5D:D1:3B:90:16:01:A1:D6:20:39:97:4C:71:DA:D9:87"
+  EXPECTED_SHA256: "13:1A:C8:4A:42:40:B0:AD:92:1C:A7:00:F0:DB:D9:98:4B:75:54:FB:99:F4:0F:96:C9:7F:08:E9:5C:AC:95:2A"
+  JAVA_VERSION: "17"
+
+jobs:
+  build:
+    name: Compile Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission to gradlew
+        run: chmod +x gradlew
+
+      - name: Prepare debug keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -storetype JKS -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias androiddebugkey -keystore debug.keystore \
+              -storepass android -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Decode release keystore from secrets
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            echo "HAS_RELEASE_KEYSTORE=true" >> "$GITHUB_OUTPUT"
+            ALIAS="${KEY_ALIAS:-upload}"
+            echo "KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/my-upload-key.jks" >> "$GITHUB_ENV"
+            echo "Release keystore decoded (alias=$ALIAS)"
+          else
+            echo "HAS_RELEASE_KEYSTORE=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Secrets KEYSTORE_BASE64 / STORE_PASSWORD / KEY_PASSWORD no configurados. Solo se generará APK debug."
+          fi
+
+      - name: Verify release certificate fingerprints
+        if: steps.keystore.outputs.HAS_RELEASE_KEYSTORE == 'true'
+        run: |
+          set -e
+          FINGERPRINTS=$(keytool -list -v -keystore my-upload-key.jks -storepass "$STORE_PASSWORD" -alias "${KEY_ALIAS:-upload}" 2>/dev/null || true)
+          echo "$FINGERPRINTS" | grep -E "SHA1:|SHA256:" || true
+          SHA1=$(echo "$FINGERPRINTS" | grep "SHA1:" | head -1 | sed 's/.*SHA1: *//' | tr -d ' ')
+          SHA256=$(echo "$FINGERPRINTS" | grep "SHA256:" | head -1 | sed 's/.*SHA256: *//' | tr -d ' ')
+          echo "Detected SHA-1:   $SHA1"
+          echo "Detected SHA-256: $SHA256"
+          echo "Expected SHA-1:   $EXPECTED_SHA1"
+          echo "Expected SHA-256: $EXPECTED_SHA256"
+          # Normalizar comparación (mayúsculas, sin espacios)
+          N_SHA1=$(echo "$SHA1" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
+          N_EXP1=$(echo "$EXPECTED_SHA1" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
+          N_SHA256=$(echo "$SHA256" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
+          N_EXP256=$(echo "$EXPECTED_SHA256" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
+          if [ "$N_SHA1" != "$N_EXP1" ] || [ "$N_SHA256" != "$N_EXP256" ]; then
+            echo "::error::Los fingerprints del keystore NO coinciden con los fijos del proyecto."
+            echo "Usa el keystore original que produce SHA-1=$EXPECTED_SHA1"
+            exit 1
+          fi
+          echo "Fingerprints verificados: coinciden con la firma fija del proyecto."
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --stacktrace --no-daemon
+
+      - name: Build release APK (signed)
+        if: steps.keystore.outputs.HAS_RELEASE_KEYSTORE == 'true'
+        env:
+          KEYSTORE_PATH: ${{ env.KEYSTORE_PATH }}
+          STORE_PASSWORD: ${{ env.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ env.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --stacktrace --no-daemon
+
+      - name: Locate APK artifacts
+        id: apks
+        run: |
+          echo "=== APKs generadas ==="
+          find app/build/outputs/apk -name "*.apk" -type f 2>/dev/null || true
+          DEBUG_APK=$(find app/build/outputs/apk/debug -name "*.apk" -type f | head -1 || true)
+          RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" -type f | head -1 || true)
+          echo "DEBUG_APK=$DEBUG_APK" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_APK=$RELEASE_APK" >> "$GITHUB_OUTPUT"
+          if [ -n "$RELEASE_APK" ]; then
+            echo "Verificando firma de release APK..."
+            keytool -printcert -jarfile "$RELEASE_APK" 2>/dev/null | grep -E "SHA1:|SHA256:" || true
+          fi
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SeedRecovery-debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload release APK (firmada)
+        if: steps.keystore.outputs.HAS_RELEASE_KEYSTORE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SeedRecovery-release-signed
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Summary
+        run: |
+          echo "## Seed Recovery APK" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Debug APK: \`${{ steps.apks.outputs.DEBUG_APK }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Release APK: \`${{ steps.apks.outputs.RELEASE_APK }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Firma fija SHA-1: \`$EXPECTED_SHA1\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Firma fija SHA-256: \`$EXPECTED_SHA256\`" >> "$GITHUB_STEP_SUMMARY"

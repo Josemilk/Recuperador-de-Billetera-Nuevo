@@ -15,5 +15,11 @@
 .cxx
 local.properties
 .env
-debug.keystore
 .android-preview/
+app/build/
+**/build/
+
+# Keystores — nunca subir al repo. Usar GitHub Secrets.
+*.jks
+*.keystore
+debug.keystore
