@@ -310,8 +310,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _lastExportPath.value = null
                 return null
             }
-            file.writeText(all.joinToString("
-"))
+            file.writeText(all.joinToString("\n"))
             _lastExportPath.value = file.absolutePath
             file.absolutePath
         } catch (e: Exception) {
