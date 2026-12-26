@@ -379,23 +379,39 @@ class CryptoRecoveryEngine(private val context: Context) {
             val masterKey = org.bitcoinj.crypto.HDKeyDerivation.createMasterPrivateKey(seed.seedBytes)
 
             when (network) {
-                "Bitcoin", "Bitcoin Cash" -> {
-                    // Default display address: BIP84 native segwit (most common modern wallets)
-                    // Full scan uses deriveBitcoinAddressSet() for BIP44/49/84 paths
+                "Bitcoin" -> {
                     val addrs = deriveBitcoinAddressSet(masterKey)
-                    val preferred = addrs.firstOrNull { it.first == "BIP84" }?.second
+                    addrs.firstOrNull { it.first == "BIP84" }?.second
                         ?: addrs.firstOrNull()?.second
                         ?: "error:no-btc-addr"
-                    if (network == "Bitcoin Cash") "bitcoincash:$preferred" else preferred
                 }
-                "Ethereum", "Ethereum Classic", "Arbitrum", "USDT ERC-20" -> {
-                    // BIP44 Ethereum: m/44'/60'/0'/0/0
-                    val purpose = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(masterKey, org.bitcoinj.crypto.ChildNumber(44, true))
-                    val coin = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(purpose, org.bitcoinj.crypto.ChildNumber(60, true))
-                    val account = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(coin, org.bitcoinj.crypto.ChildNumber(0, true))
-                    val change = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(account, org.bitcoinj.crypto.ChildNumber(0, false))
-                    val addressKey = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(change, org.bitcoinj.crypto.ChildNumber(0, false))
-                    ethAddressFromKey(addressKey)
+                "Bitcoin Cash" -> {
+                    // BIP44 coin type 145 for BCH; CashAddr of hash160 (NOT a BTC Base58 with prefix)
+                    deriveBitcoinCashCashAddr(masterKey)
+                }
+                "Ethereum", "USDT ERC-20" -> {
+                    // BIP44 Ethereum coin type 60: m/44'/60'/0'/0/0
+                    try {
+                        ethAddressFromKey(deriveEvmKey(masterKey, coinType = 60))
+                    } catch (e: IllegalStateException) {
+                        "error:keccak-unavailable"
+                    }
+                }
+                "Ethereum Classic" -> {
+                    // BIP44 ETC coin type 61: m/44'/61'/0'/0/0
+                    try {
+                        ethAddressFromKey(deriveEvmKey(masterKey, coinType = 61))
+                    } catch (e: IllegalStateException) {
+                        "error:keccak-unavailable"
+                    }
+                }
+                "Arbitrum" -> {
+                    // Same address format as ETH (EVM); balance queried on Arbitrum RPC only
+                    try {
+                        ethAddressFromKey(deriveEvmKey(masterKey, coinType = 60))
+                    } catch (e: IllegalStateException) {
+                        "error:keccak-unavailable"
+                    }
                 }
                 else -> {
                     val seedBytes = mnemonicToSeed(phrase, passphrase)
@@ -464,27 +480,76 @@ class CryptoRecoveryEngine(private val context: Context) {
         return results
     }
 
-    /** Ethereum address from EC key: Keccak-256 of uncompressed pubkey (without 0x04), last 20 bytes. */
-    private fun ethAddressFromKey(key: org.bitcoinj.crypto.DeterministicKey): String {
-        val pub = key.pubKeyPoint.getEncoded(false) // uncompressed 65 bytes starting with 0x04
-        val pubNoPrefix = pub.copyOfRange(1, pub.size)
-        val hash = keccak256(pubNoPrefix)
-        val addrBytes = hash.copyOfRange(hash.size - 20, hash.size)
-        return "0x" + addrBytes.joinToString("") { "%02x".format(it) }
+    private fun deriveEvmKey(masterKey: org.bitcoinj.crypto.DeterministicKey, coinType: Int): org.bitcoinj.crypto.DeterministicKey {
+        val purpose = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(masterKey, org.bitcoinj.crypto.ChildNumber(44, true))
+        val coin = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(purpose, org.bitcoinj.crypto.ChildNumber(coinType, true))
+        val account = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(coin, org.bitcoinj.crypto.ChildNumber(0, true))
+        val change = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(account, org.bitcoinj.crypto.ChildNumber(0, false))
+        return org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(change, org.bitcoinj.crypto.ChildNumber(0, false))
     }
 
-    /** Compact Keccak-256 (SHA-3 variant used by Ethereum). */
-    private fun keccak256(input: ByteArray): ByteArray {
-        // Use BouncyCastle if present via bitcoinj, otherwise pure fallback via MessageDigest if available
+    /**
+     * Bitcoin Cash CashAddr (P2PKH) from BIP44 path m/44'/145'/0'/0/0.
+     * Uses hash160 of the compressed pubkey encoded with CashAddr — never a BTC Base58 string.
+     */
+    private fun deriveBitcoinCashCashAddr(masterKey: org.bitcoinj.crypto.DeterministicKey): String {
         return try {
-            val digest = org.bouncycastle.jcajce.provider.digest.Keccak.Digest256()
-            digest.update(input)
-            digest.digest()
+            val purpose = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(masterKey, org.bitcoinj.crypto.ChildNumber(44, true))
+            val coin = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(purpose, org.bitcoinj.crypto.ChildNumber(145, true))
+            val account = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(coin, org.bitcoinj.crypto.ChildNumber(0, true))
+            val change = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(account, org.bitcoinj.crypto.ChildNumber(0, false))
+            val key = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(change, org.bitcoinj.crypto.ChildNumber(0, false))
+            val pubCompressed = key.pubKey // compressed
+            val hash160 = org.bitcoinj.core.Utils.sha256hash160(pubCompressed)
+            CashAddr.encodeP2pkh(hash160, "bitcoincash")
         } catch (e: Exception) {
-            // Fallback: not true Keccak but keeps app running; prefer BouncyCastle from bitcoinj
-            MessageDigest.getInstance("SHA-256").digest(input)
+            "error:bch:${e.message?.take(20)}"
         }
     }
+
+    /**
+     * Ethereum address from EC key:
+     * Keccak-256(uncompressed pubkey without 0x04 prefix) → last 20 bytes → EIP-55 checksum.
+     * Never substitutes SHA-256 for Keccak.
+     */
+    private fun ethAddressFromKey(key: org.bitcoinj.crypto.DeterministicKey): String {
+        val pub = key.pubKeyPoint.getEncoded(false) // 65 bytes, 0x04 || X || Y
+        require(pub.size == 65 && pub[0] == 0x04.toByte()) { "expected uncompressed pubkey" }
+        val pubNoPrefix = pub.copyOfRange(1, 65)
+        val hash = keccak256(pubNoPrefix)
+        val addrBytes = hash.copyOfRange(12, 32) // last 20 bytes
+        val rawHex = addrBytes.joinToString("") { "%02x".format(it) }
+        return toEip55Address(rawHex)
+    }
+
+    /** EIP-55 checksummed 0x address. */
+    private fun toEip55Address(rawHexLower: String): String {
+        val hex = rawHexLower.lowercase().removePrefix("0x")
+        val hash = keccak256(hex.toByteArray(Charsets.US_ASCII))
+        val sb = StringBuilder("0x")
+        for (i in hex.indices) {
+            val nibble = (hash[i / 2].toInt() ushr (if (i % 2 == 0) 4 else 0)) and 0x0f
+            sb.append(if (nibble >= 8) hex[i].uppercaseChar() else hex[i])
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Keccak-256 only. Uses BouncyCastle (shipped with bitcoinj).
+     * Throws if unavailable — never falls back to SHA-256.
+     */
+    private fun keccak256(input: ByteArray): ByteArray {
+        return try {
+            val digest = org.bouncycastle.crypto.digests.KeccakDigest(256)
+            digest.update(input, 0, input.size)
+            val out = ByteArray(digest.digestSize)
+            digest.doFinal(out, 0)
+            out
+        } catch (e: Exception) {
+            throw IllegalStateException("Keccak-256 unavailable; cannot derive Ethereum address", e)
+        }
+    }
+
 
     // Per-network rate limiting (ms between requests). Public RPCs ban aggressive clients.
     private val lastRequestMs = mutableMapOf<String, Long>()
@@ -516,8 +581,34 @@ class CryptoRecoveryEngine(private val context: Context) {
             respectRateLimit(network)
             when (network) {
                 "Bitcoin" -> queryBlockCypherBalance("btc", address)
-                "Bitcoin Cash" -> queryBlockCypherBalance("bch", address)
-                "Ethereum", "Arbitrum", "USDT ERC-20", "Ethereum Classic" -> queryEthBalance(address)
+                "Bitcoin Cash" -> queryBitcoinCashBalance(address)
+                "Ethereum", "USDT ERC-20" -> queryEvmBalance(
+                    address,
+                    expectedChainId = 1L,
+                    endpoints = listOf(
+                        "https://cloudflare-eth.com",
+                        "https://rpc.ankr.com/eth",
+                        "https://ethereum.publicnode.com"
+                    )
+                )
+                "Ethereum Classic" -> queryEvmBalance(
+                    address,
+                    expectedChainId = 61L,
+                    endpoints = listOf(
+                        "https://etc.rivet.link",
+                        "https://etc.mytokenpocket.vip",
+                        "https://rpc.ankr.com/etc"
+                    )
+                )
+                "Arbitrum" -> queryEvmBalance(
+                    address,
+                    expectedChainId = 42161L,
+                    endpoints = listOf(
+                        "https://arb1.arbitrum.io/rpc",
+                        "https://rpc.ankr.com/arbitrum",
+                        "https://arbitrum-one.publicnode.com"
+                    )
+                )
                 "Solana" -> querySolanaBalance(address)
                 "TRX", "USDT TRC-20" -> queryTrxBalance(address)
                 else -> 0.0
@@ -528,8 +619,7 @@ class CryptoRecoveryEngine(private val context: Context) {
     }
 
     private fun queryBlockCypherBalance(coin: String, address: String): Double {
-        val clean = address.removePrefix("bitcoincash:")
-        val url = "https://api.blockcypher.com/v1/$coin/main/addrs/$clean/balance"
+        val url = "https://api.blockcypher.com/v1/$coin/main/addrs/$address/balance"
         val request = Request.Builder().url(url).header("User-Agent", "SeedRecovery/1.0").build()
         client.newCall(request).execute().use { response ->
             if (response.code == 429) {
@@ -543,16 +633,49 @@ class CryptoRecoveryEngine(private val context: Context) {
         }
     }
 
-    private fun queryEthBalance(address: String): Double {
-        val payload = """{"jsonrpc":"2.0","method":"eth_getBalance","params":["$address","latest"],"id":1}"""
-        val body = payload.toRequestBody("application/json".toMediaTypeOrNull())
-        val endpoints = listOf(
-            "https://cloudflare-eth.com",
-            "https://rpc.ankr.com/eth",
-            "https://ethereum.publicnode.com"
-        )
+    /** BCH balance via BlockCypher using full CashAddr (with or without prefix). */
+    private fun queryBitcoinCashBalance(cashAddr: String): Double {
+        if (!CashAddr.isValidFormat(cashAddr) && !cashAddr.startsWith("error:")) {
+            // still try API; may accept legacy cashaddr without prefix
+        }
+        // BlockCypher BCH accepts cashaddr; keep full form when possible
+        val urlAddr = cashAddr
+        val url = "https://api.blockcypher.com/v1/bch/main/addrs/$urlAddr/balance"
+        val request = Request.Builder().url(url).header("User-Agent", "SeedRecovery/1.0").build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (response.code == 429) {
+                    Thread.sleep(2000)
+                    return 0.0
+                }
+                if (!response.isSuccessful) return 0.0
+                val body = response.body?.string() ?: return 0.0
+                val json = JSONObject(body)
+                json.optLong("final_balance", 0L).toDouble() / 100_000_000.0
+            }
+        } catch (_: Exception) {
+            0.0
+        }
+    }
+
+    /**
+     * EVM balance via JSON-RPC. Verifies eth_chainId when [expectedChainId] is set
+     * so Ethereum / ETC / Arbitrum are not mixed.
+     */
+    private fun queryEvmBalance(
+        address: String,
+        expectedChainId: Long?,
+        endpoints: List<String>
+    ): Double {
         for (endpoint in endpoints) {
             try {
+                if (expectedChainId != null) {
+                    val chainId = ethChainId(endpoint) ?: continue
+                    if (chainId != expectedChainId) continue
+                }
+                val payload =
+                    """{"jsonrpc":"2.0","method":"eth_getBalance","params":["$address","latest"],"id":1}"""
+                val body = payload.toRequestBody("application/json".toMediaTypeOrNull())
                 val request = Request.Builder()
                     .url(endpoint)
                     .post(body)
@@ -566,6 +689,7 @@ class CryptoRecoveryEngine(private val context: Context) {
                     if (!response.isSuccessful) return@use
                     val text = response.body?.string() ?: return@use
                     val json = JSONObject(text)
+                    if (json.has("error")) return@use
                     val hex = json.optString("result", "0x0")
                     if (hex.isBlank() || hex == "null") return@use
                     val wei = hex.removePrefix("0x").toBigIntegerOrNull(16) ?: return@use
@@ -575,6 +699,29 @@ class CryptoRecoveryEngine(private val context: Context) {
         }
         return 0.0
     }
+
+    private fun ethChainId(endpoint: String): Long? {
+        return try {
+            val payload = """{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}"""
+            val body = payload.toRequestBody("application/json".toMediaTypeOrNull())
+            val request = Request.Builder()
+                .url(endpoint)
+                .post(body)
+                .header("Content-Type", "application/json")
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val text = response.body?.string() ?: return null
+                val json = JSONObject(text)
+                val hex = json.optString("result", "")
+                if (hex.isBlank()) return null
+                hex.removePrefix("0x").toLongOrNull(16)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
 
     /** Solana public RPC: getBalance (lamports → SOL). */
     private fun querySolanaBalance(address: String): Double {
