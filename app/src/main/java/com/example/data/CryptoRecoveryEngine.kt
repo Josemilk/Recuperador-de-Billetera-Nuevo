@@ -279,20 +279,14 @@ class CryptoRecoveryEngine(private val context: Context) {
 
 
     /**
-     * BIP-39 mnemonic + passphrase → 512-bit seed (PBKDF2-HMAC-SHA512, 2048 iterations).
-     * Real standard step. bitcoinj also does this internally.
+     * BIP-39 mnemonic + passphrase → 64-byte seed.
+     * Delegates to [Bip39WordList.mnemonicToSeed]: NFKD normalization,
+     * PBKDF2-HMAC-SHA512, 2048 iterations, salt = "mnemonic" + passphrase.
      */
     private fun mnemonicToSeed(mnemonic: String, passphrase: String = ""): ByteArray {
-        val salt = ("mnemonic" + passphrase).toByteArray(Charsets.UTF_8)
-        val factory = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512")
-        val spec = javax.crypto.spec.PBEKeySpec(
-            mnemonic.toCharArray(),
-            salt,
-            2048,
-            512
-        )
-        return factory.generateSecret(spec).encoded
+        return Bip39WordList.mnemonicToSeed(mnemonic, passphrase)
     }
+
 
     /**
      * Real multi-chain address derivation.
