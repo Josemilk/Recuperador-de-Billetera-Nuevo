@@ -413,21 +413,16 @@ class CryptoRecoveryEngine(private val context: Context) {
                         "error:keccak-unavailable"
                     }
                 }
-                else -> {
+                "Solana" -> {
                     val seedBytes = mnemonicToSeed(phrase, passphrase)
-                    val mac = javax.crypto.Mac.getInstance("HmacSHA512")
-                    mac.init(javax.crypto.spec.SecretKeySpec("Bitcoin seed".toByteArray(Charsets.UTF_8), "HmacSHA512"))
-                    val master = mac.doFinal(seedBytes)
-                    val netMac = javax.crypto.Mac.getInstance("HmacSHA512")
-                    netMac.init(javax.crypto.spec.SecretKeySpec(master, "HmacSHA512"))
-                    val derived = netMac.doFinal(network.toByteArray(Charsets.UTF_8))
-                    val hex = derived.joinToString("") { "%02x".format(it) }
-                    when (network) {
-                        "Solana" -> hex.take(44)
-                        "TRX", "USDT TRC-20" -> "T" + hex.take(33)
-                        else -> "0x" + hex.take(40)
-                    }
+                    SolanaAddress.fromSeed(seedBytes)
                 }
+                "TRX", "USDT TRC-20" -> {
+                    // BIP44 coin type 195: m/44'/195'/0'/0/0
+                    val key = deriveEvmKey(masterKey, coinType = 195)
+                    TronAddress.fromDeterministicKey(key)
+                }
+                else -> "error:unsupported-network"
             }
         } catch (e: Exception) {
             "error:${e.message?.take(24)}"
@@ -582,7 +577,7 @@ class CryptoRecoveryEngine(private val context: Context) {
             when (network) {
                 "Bitcoin" -> queryBlockCypherBalance("btc", address)
                 "Bitcoin Cash" -> queryBitcoinCashBalance(address)
-                "Ethereum", "USDT ERC-20" -> queryEvmBalance(
+                "Ethereum" -> queryEvmBalance(
                     address,
                     expectedChainId = 1L,
                     endpoints = listOf(
@@ -610,7 +605,9 @@ class CryptoRecoveryEngine(private val context: Context) {
                     )
                 )
                 "Solana" -> querySolanaBalance(address)
-                "TRX", "USDT TRC-20" -> queryTrxBalance(address)
+                "TRX" -> queryTrxBalance(address)
+                "USDT ERC-20" -> queryErc20Balance(address, Erc20Token.USDT_ETHEREUM)
+                "USDT TRC-20" -> queryTrc20Balance(address, Trc20Token.USDT_TRON)
                 else -> 0.0
             }
         } catch (e: Exception) {
@@ -725,6 +722,7 @@ class CryptoRecoveryEngine(private val context: Context) {
 
     /** Solana public RPC: getBalance (lamports → SOL). */
     private fun querySolanaBalance(address: String): Double {
+        if (!SolanaAddress.isValidAddress(address)) return 0.0
         val payload = """{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["$address"]}"""
         val body = payload.toRequestBody("application/json".toMediaTypeOrNull())
         val endpoints = listOf(
@@ -747,17 +745,19 @@ class CryptoRecoveryEngine(private val context: Context) {
                     if (!response.isSuccessful) return@use
                     val text = response.body?.string() ?: return@use
                     val json = JSONObject(text)
+                    if (json.has("error")) return@use
                     val result = json.optJSONObject("result") ?: return@use
                     val lamports = result.optLong("value", 0L)
-                    return lamports.toDouble() / 1_000_000_000.0
+                    return lamports.toDouble() / 1_000_000_000.0 // lamports → SOL
                 }
             } catch (_: Exception) { }
         }
         return 0.0
     }
 
-    /** TRON public API (TronGrid): account balance in sun → TRX. */
+    /** Native TRX balance (sun → TRX). Never used for USDT TRC-20. */
     private fun queryTrxBalance(address: String): Double {
+        if (!TronAddress.isValidAddress(address)) return 0.0
         val endpoints = listOf(
             "https://api.trongrid.io/v1/accounts/$address",
             "https://api.tronstack.io/v1/accounts/$address"
@@ -789,8 +789,115 @@ class CryptoRecoveryEngine(private val context: Context) {
         return 0.0
     }
 
+    /**
+     * ERC-20 balanceOf via eth_call. Does NOT use eth_getBalance (native ETH).
+     * Selector: keccak256("balanceOf(address)")[0:4] = 0x70a08231
+     */
+    private fun queryErc20Balance(holderAddress: String, token: Erc20Token): Double {
+        val holder = holderAddress.removePrefix("0x").removePrefix("0X").lowercase()
+        if (holder.length != 40) return 0.0
+        // balanceOf(address) selector + 32-byte padded address
+        val data = "0x70a08231000000000000000000000000$holder"
+        val call = JSONObject()
+            .put("to", token.contract)
+            .put("data", data)
+        val payload = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("method", "eth_call")
+            .put("params", org.json.JSONArray().put(call).put("latest"))
+            .put("id", 1)
+            .toString()
+        val body = payload.toRequestBody("application/json".toMediaTypeOrNull())
 
+        for (endpoint in token.rpcEndpoints) {
+            try {
+                val chainId = ethChainId(endpoint)
+                if (chainId != null && chainId != token.chainId) continue
+                val request = Request.Builder()
+                    .url(endpoint)
+                    .post(body)
+                    .header("Content-Type", "application/json")
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (response.code == 429) {
+                        Thread.sleep(1500)
+                        return@use
+                    }
+                    if (!response.isSuccessful) return@use
+                    val text = response.body?.string() ?: return@use
+                    val json = JSONObject(text)
+                    if (json.has("error")) return@use
+                    val hex = json.optString("result", "")
+                    if (hex.isBlank() || hex == "0x" || hex == "null") return@use
+                    val raw = hex.removePrefix("0x").toBigIntegerOrNull(16) ?: return@use
+                    val divisor = Math.pow(10.0, token.decimals.toDouble())
+                    return raw.toDouble() / divisor
+                }
+            } catch (_: Exception) { }
+        }
+        return 0.0
+    }
 
+    /**
+     * TRC-20 balanceOf via TronGrid triggerconstantcontract.
+     * Returns token units (USDT), never native TRX.
+     */
+    private fun queryTrc20Balance(holderBase58: String, token: Trc20Token): Double {
+        if (!TronAddress.isValidAddress(holderBase58)) return 0.0
+        // parameter: address without 41 prefix, hex-padded to 32 bytes (ABI style)
+        val ownerHex = tronAddressToHexParam(holderBase58) ?: return 0.0
+        val bodyJson = JSONObject()
+            .put("owner_address", holderBase58)
+            .put("contract_address", token.contractBase58)
+            .put("function_selector", "balanceOf(address)")
+            .put("parameter", ownerHex)
+            .put("visible", true)
+            .toString()
+        val body = bodyJson.toRequestBody("application/json".toMediaTypeOrNull())
+        val endpoints = listOf(
+            "https://api.trongrid.io/wallet/triggerconstantcontract",
+            "https://api.tronstack.io/wallet/triggerconstantcontract"
+        )
+        for (url in endpoints) {
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .post(body)
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", "SeedRecovery/1.0")
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (response.code == 429) {
+                        Thread.sleep(2000)
+                        return@use
+                    }
+                    if (!response.isSuccessful) return@use
+                    val text = response.body?.string() ?: return@use
+                    val json = JSONObject(text)
+                    val resultArr = json.optJSONArray("constant_result")
+                    if (resultArr == null || resultArr.length() == 0) return@use
+                    val hex = resultArr.getString(0)
+                    if (hex.isBlank()) return@use
+                    val raw = hex.toBigIntegerOrNull(16) ?: return@use
+                    val divisor = Math.pow(10.0, token.decimals.toDouble())
+                    return raw.toDouble() / divisor
+                }
+            } catch (_: Exception) { }
+        }
+        return 0.0
+    }
+
+    /** TRON Base58 → 32-byte hex parameter for ABI address (strip 0x41, left-pad). */
+    private fun tronAddressToHexParam(base58: String): String? {
+        return try {
+            val decoded = Base58.decode(base58)
+            if (decoded.size != 25) return null
+            val addr20 = decoded.copyOfRange(1, 21) // skip 0x41
+            addr20.joinToString("") { "%02x".format(it) }.padStart(64, '0')
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun searchMatch(query: String, validPhrases: List<String>): List<WalletItem> {
         val results = mutableListOf<WalletItem>()
