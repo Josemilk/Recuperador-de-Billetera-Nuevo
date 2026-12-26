@@ -107,17 +107,15 @@ fun ScannerScreen(viewModel: MainViewModel) {
             }
         }
 
-        // Monitor en Tiempo Real Card
+        // Monitor compacto con datos reales
         Card(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(24.dp),
+            shape = RoundedCornerShape(12.dp),
             colors = CardDefaults.cardColors(containerColor = Color(0xFFA7FFEB))
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -125,63 +123,63 @@ fun ScannerScreen(viewModel: MainViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Monitor en Tiempo Real",
-                        fontSize = 22.sp,
+                        text = "Monitor",
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFF003D33)
                     )
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = Color.White,
-                        modifier = Modifier.height(36.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = statusButtonText,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFF00695C),
-                                fontSize = 14.sp
-                            )
-                        }
+                    Surface(shape = RoundedCornerShape(10.dp), color = Color.White) {
+                        Text(
+                            text = statusButtonText,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF00695C),
+                            fontSize = 12.sp
+                        )
                     }
                 }
-
-                Text(
-                    text = "${wordPack.size} palabras • $cps comb/s • multi-cadena",
-                    fontSize = 15.sp,
-                    color = Color(0xFF004D40),
-                    fontWeight = FontWeight.Medium
-                )
-
-                // Progress Bar with indicator
-                Box(modifier = Modifier.fillMaxWidth().height(12.dp), contentAlignment = Alignment.CenterEnd) {
-                    LinearProgressIndicator(
-                        progress = { (totalCreated % 10000) / 10000f },
-                        modifier = Modifier.fillMaxWidth().height(6.dp),
-                        color = Color(0xFF00796B),
-                        trackColor = Color(0xFF80CBC4)
-                    )
-                }
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Espacio total: 5,27×10^39 • Omitidas: $skippedCount",
-                        fontSize = 13.sp,
+                        text = "$cps comb/s",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
                         color = Color(0xFF004D40)
                     )
                     Text(
-                        text = "Progreso Query: $queryProgress",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF004D40)
+                        text = "Omitidas: $skippedCount",
+                        fontSize = 12.sp,
+                        color = Color(0xFF004D40),
+                        maxLines = 1
+                    )
+                    Text(
+                        text = queryProgress,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color(0xFF004D40),
+                        maxLines = 1
                     )
                 }
+                LinearProgressIndicator(
+                    progress = {
+                        // Real: fraction of valid phrases queried, else pulse on generation activity
+                        when {
+                            isQuerying && queryProgress.contains("/") -> {
+                                val parts = queryProgress.split("/")
+                                val a = parts.getOrNull(0)?.trim()?.toFloatOrNull() ?: 0f
+                                val b = parts.getOrNull(1)?.trim()?.toFloatOrNull() ?: 1f
+                                if (b > 0f) (a / b).coerceIn(0f, 1f) else 0f
+                            }
+                            isGenerating -> ((totalCreated % 1000L) / 1000f)
+                            else -> 0f
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(4.dp),
+                    color = Color(0xFF00796B),
+                    trackColor = Color(0xFF80CBC4)
+                )
             }
         }
 
@@ -221,7 +219,7 @@ fun ScannerScreen(viewModel: MainViewModel) {
                         if (validPhrases.isEmpty() && duplicatePhrases.isEmpty()) {
                             Text("Aún no hay frases válidas generadas.")
                         } else {
-                            val display = validPhrases.takeLast(400)
+                            val display = validPhrases
                             display.forEachIndexed { i, phrase ->
                                 val globalIndex = validPhrases.size - display.size + i + 1
                                 // Original phrase
@@ -298,7 +296,7 @@ fun ScannerScreen(viewModel: MainViewModel) {
                                         }
                                     }
                                 }
-                            if (validPhrases.size > 400) {
+                            if (false && validPhrases.size > 400) {
                                 Text(
                                     "… mostrando las últimas 400 de ${validPhrases.size}",
                                     style = MaterialTheme.typography.labelSmall
@@ -318,8 +316,20 @@ fun ScannerScreen(viewModel: MainViewModel) {
                             Text("Subir pack")
                         }
                         TextButton(onClick = {
-                            viewModel.exportValidPhrasesToTxt()
-                            showValidPhrasesDialog = false
+                            val path = viewModel.exportValidPhrasesToTxt()
+                            if (path != null) {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "Guardado: $path",
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            } else {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "No hay frases válidas para exportar",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         }) {
                             Icon(Icons.Default.Download, contentDescription = null)
                             Spacer(Modifier.width(4.dp))

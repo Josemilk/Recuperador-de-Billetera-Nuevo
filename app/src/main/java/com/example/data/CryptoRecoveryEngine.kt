@@ -62,7 +62,7 @@ class CryptoRecoveryEngine(private val context: Context) {
     var queryProgressText = "0 / 0"
 
     // Small in-memory cache of recent hashes for speed; authoritative store is Room (no cap).
-    private val recentHashCache = mutableSetOf<Long>()
+    private val recentHashCache = mutableSetOf<String>()
     private val CACHE_SOFT_LIMIT = 200_000
 
     var onSequenceUpdate: (String) -> Unit = {}
@@ -106,37 +106,76 @@ class CryptoRecoveryEngine(private val context: Context) {
         notificationManager.notify(Random.nextInt(1000, 9999), builder.build())
     }
 
-    fun startGeneration(userWords: List<String>, wordPack: List<String>, passphrase: String) {
+    /**
+     * Generate candidate mnemonics.
+     * [knownSlots]: exactly 12 entries. Non-blank = fixed known word at that position (never moved).
+     * Blank = unknown position filled randomly from [wordPack] (or BIP-39 wordlist if pack empty).
+     */
+    fun startGeneration(knownSlots: List<String>, wordPack: List<String>, passphrase: String) {
         if (isGenerating) return
         isGenerating = true
 
         generationJob = CoroutineScope(Dispatchers.IO).launch {
-            val sourcePool = if (userWords.isNotEmpty()) userWords else wordPack
-            if (sourcePool.isEmpty()) {
+            // Normalize to 12 slots; preserve known positions exactly
+            val slots = (0 until 12).map { i ->
+                knownSlots.getOrNull(i)?.trim()?.lowercase().orEmpty()
+            }
+            val knownCount = slots.count { it.isNotEmpty() }
+            val unknownCount = 12 - knownCount
+
+            // Validate known words up front
+            for ((idx, w) in slots.withIndex()) {
+                if (w.isNotEmpty() && !Bip39WordList.isValidWord(w)) {
+                    onLogUpdate(
+                        ActivityLogEntry(
+                            dateFormat.format(Date()),
+                            "INVALID",
+                            "Posición ${idx + 1}: '$w' no es palabra BIP-39 oficial. Corrígelo antes de generar.",
+                            w
+                        )
+                    )
+                    isGenerating = false
+                    return@launch
+                }
+            }
+
+            val pool = when {
+                wordPack.isNotEmpty() -> wordPack.map { it.trim().lowercase() }.filter { Bip39WordList.isValidWord(it) }
+                else -> Bip39WordList.WORD_LIST
+            }
+            if (pool.isEmpty()) {
+                onLogUpdate(
+                    ActivityLogEntry(
+                        dateFormat.format(Date()),
+                        "INVALID",
+                        "No hay pack de palabras ni wordlist para rellenar posiciones desconocidas.",
+                        ""
+                    )
+                )
                 isGenerating = false
                 return@launch
             }
 
-            var localSecCount = 0
-            val startTime = System.currentTimeMillis()
+            // Theoretical search space for progress (capped display)
+            val spaceEstimate = if (unknownCount == 0) 1.0 else {
+                // pool size ^ unknownCount (log-scale safe)
+                Math.pow(pool.size.toDouble().coerceAtMost(2048.0), unknownCount.toDouble().coerceAtMost(8.0))
+            }
 
-            while (isGenerating && currentPosition < Int.MAX_VALUE) {
+            var windowCount = 0
+            var windowStart = System.currentTimeMillis()
+
+            while (isGenerating) {
                 currentPosition++
                 totalCombinationsCreated++
-                localSecCount++
+                windowCount++
 
-                val phraseList = mutableListOf<String>()
-                for (i in 0 until 12) {
-                    if (i < userWords.size) {
-                        phraseList.add(userWords[i])
-                    } else {
-                        phraseList.add(sourcePool.random())
-                    }
+                val phraseList = slots.map { known ->
+                    if (known.isNotEmpty()) known else pool.random()
                 }
                 val phraseStr = phraseList.joinToString(" ")
-                val phraseHash = phraseStr.hashCode().toLong() xor (phraseStr.length.toLong() shl 32)
+                val phraseHash = sha256Hex(phraseStr)
 
-                // No hard memory cap. Cache + Room (persistent across restarts).
                 val alreadySeen = if (recentHashCache.contains(phraseHash)) {
                     true
                 } else {
@@ -144,39 +183,58 @@ class CryptoRecoveryEngine(private val context: Context) {
                 }
                 if (alreadySeen) {
                     skippedCount++
-                    continue
-                }
-                recentHashCache.add(phraseHash)
-                if (recentHashCache.size > CACHE_SOFT_LIMIT) {
-                    val drop = recentHashCache.take(CACHE_SOFT_LIMIT / 4)
-                    recentHashCache.removeAll(drop.toSet())
-                }
-                dao.insertHash(SeenHashEntity(phraseHash))
-
-                onSequenceUpdate(phraseStr)
-
-                val isValidBip39 = Bip39WordList.isValidMnemonic(phraseList)
-                val timeStr = dateFormat.format(Date())
-
-                if (isValidBip39) {
-                    validCount++
-                    dao.insertValidPhrase(ValidPhraseEntity(phraseStr))
-                    onLogUpdate(ActivityLogEntry(timeStr, "VALID", "Valid BIP-39 phrase (checksum OK)", phraseStr))
+                    // still update CPS window
                 } else {
-                    invalidCount++
-                    onLogUpdate(ActivityLogEntry(timeStr, "INVALID", "Invalid BIP-39 (word or checksum fail)", phraseStr))
+                    recentHashCache.add(phraseHash)
+                    if (recentHashCache.size > CACHE_SOFT_LIMIT) {
+                        val drop = recentHashCache.take(CACHE_SOFT_LIMIT / 4)
+                        recentHashCache.removeAll(drop.toSet())
+                    }
+                    dao.insertHash(SeenHashEntity(phraseHash))
+
+                    onSequenceUpdate(phraseStr)
+
+                    val isValidBip39 = Bip39WordList.isValidMnemonic(phraseList)
+                    val timeStr = dateFormat.format(Date())
+
+                    if (isValidBip39) {
+                        validCount++
+                        dao.insertValidPhrase(ValidPhraseEntity(phraseStr))
+                        onLogUpdate(ActivityLogEntry(timeStr, "VALID", "Valid BIP-39 phrase (checksum OK)", phraseStr))
+                    } else {
+                        invalidCount++
+                        // Only log a sample of invalids to avoid flooding UI
+                        if (invalidCount <= 20L || invalidCount % 100L == 0L) {
+                            onLogUpdate(ActivityLogEntry(timeStr, "INVALID", "Invalid BIP-39 (checksum fail)", phraseStr))
+                        }
+                    }
                 }
 
-                val elapsed = System.currentTimeMillis() - startTime
-                if (elapsed >= 1000) {
-                    combinationsPerSecond = localSecCount
-                    localSecCount = 0
+                val now = System.currentTimeMillis()
+                if (now - windowStart >= 1000L) {
+                    combinationsPerSecond = windowCount
+                    windowCount = 0
+                    windowStart = now
+                    // Progress 0..1 based on combinations vs estimate (informational)
+                    val prog = if (spaceEstimate <= 0) 0.0 else (totalCombinationsCreated / spaceEstimate).coerceIn(0.0, 1.0)
+                    queryProgressText = "gen ${(prog * 100).toInt()}%"
                     onStatsUpdate()
                 }
 
-                delay(15)
+                // Yield without artificial throttle when possible; tiny delay keeps UI responsive
+                if (totalCombinationsCreated % 50L == 0L) {
+                    delay(1)
+                }
             }
         }
+    }
+
+    /** SHA-256 hex id for a mnemonic — avoids weak hashCode collisions. */
+    fun sha256Hex(phrase: String): String {
+        val normalized = Bip39WordList.normalizeMnemonic(phrase)
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(normalized.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
 
@@ -209,16 +267,37 @@ class CryptoRecoveryEngine(private val context: Context) {
 
                 val timeStr = dateFormat.format(Date())
                 
+                // Build (network, address) pairs — Bitcoin expands to BIP44/49/84
+                val targets = mutableListOf<Pair<String, String>>()
                 for (net in networks) {
-                    if (!isQuerying) break
-                    val address = deriveMultiChainAddress(phrase, passphrase, net)
+                    if (net == "Bitcoin") {
+                        try {
+                            val words = phrase.trim().split(Regex("\\s+"))
+                            val seed = org.bitcoinj.wallet.DeterministicSeed(words, null, passphrase, 0L)
+                            val master = org.bitcoinj.crypto.HDKeyDerivation.createMasterPrivateKey(seed.seedBytes)
+                            for ((label, addr) in deriveBitcoinAddressSet(master)) {
+                                targets.add("Bitcoin/$label" to addr)
+                            }
+                        } catch (e: Exception) {
+                            targets.add("Bitcoin" to deriveMultiChainAddress(phrase, passphrase, "Bitcoin"))
+                        }
+                    } else {
+                        targets.add(net to deriveMultiChainAddress(phrase, passphrase, net))
+                    }
+                }
 
-                    val balance = queryMultiChainBalance(address, net)
+                for ((net, address) in targets) {
+                    if (!isQuerying) break
+                    if (address.startsWith("error:")) continue
+                    val balanceNet = when {
+                        net.startsWith("Bitcoin") -> "Bitcoin"
+                        else -> net
+                    }
+                    val balance = queryMultiChainBalance(address, balanceNet)
                     if (balance > 0.0) {
                         balanceFoundCount++
                         val balanceStr = "$balance ($net)"
                         onLogUpdate(ActivityLogEntry(timeStr, "BALANCE", "¡FONDOS ENCONTRADOS ($currentIndex/$totalValid)!", "$address -> Saldo: $balanceStr"))
-                        
                         val wallet = WalletItem(
                             id = UUID.randomUUID().toString(),
                             phrase = phrase,
@@ -229,10 +308,10 @@ class CryptoRecoveryEngine(private val context: Context) {
                         onWalletFound(wallet)
                         sendPushNotification("¡Fondos Encontrados ($net)!", "Saldo: $balanceStr")
                     } else {
-
-                        onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Consulta $net [$currentIndex/$totalValid]", "$address -> Saldo: 0.0 (Sin fondos)"))
+                        if (currentIndex <= 5 || currentIndex % 25 == 0) {
+                            onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Consulta $net [$currentIndex/$totalValid]", "$address -> 0"))
+                        }
                     }
-                    delay(400)
                 }
 
                 onStatsUpdate()
@@ -301,14 +380,13 @@ class CryptoRecoveryEngine(private val context: Context) {
 
             when (network) {
                 "Bitcoin", "Bitcoin Cash" -> {
-                    val purpose = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(masterKey, org.bitcoinj.crypto.ChildNumber(44, true))
-                    val coin = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(purpose, org.bitcoinj.crypto.ChildNumber(0, true))
-                    val account = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(coin, org.bitcoinj.crypto.ChildNumber(0, true))
-                    val change = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(account, org.bitcoinj.crypto.ChildNumber(0, false))
-                    val addressKey = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(change, org.bitcoinj.crypto.ChildNumber(0, false))
-                    val params = org.bitcoinj.params.MainNetParams.get()
-                    val btcAddress = org.bitcoinj.core.LegacyAddress.fromKey(params, addressKey).toString()
-                    if (network == "Bitcoin Cash") "bitcoincash:$btcAddress" else btcAddress
+                    // Default display address: BIP84 native segwit (most common modern wallets)
+                    // Full scan uses deriveBitcoinAddressSet() for BIP44/49/84 paths
+                    val addrs = deriveBitcoinAddressSet(masterKey)
+                    val preferred = addrs.firstOrNull { it.first == "BIP84" }?.second
+                        ?: addrs.firstOrNull()?.second
+                        ?: "error:no-btc-addr"
+                    if (network == "Bitcoin Cash") "bitcoincash:$preferred" else preferred
                 }
                 "Ethereum", "Ethereum Classic", "Arbitrum", "USDT ERC-20" -> {
                     // BIP44 Ethereum: m/44'/60'/0'/0/0
@@ -338,6 +416,52 @@ class CryptoRecoveryEngine(private val context: Context) {
         } catch (e: Exception) {
             "error:${e.message?.take(24)}"
         }
+    }
+
+
+    /**
+     * Derive multiple Bitcoin receive addresses (account 0 / change 0 / index 0):
+     * - BIP44 Legacy P2PKH          m/44'/0'/0'/0/0
+     * - BIP49 Nested SegWit P2SH-P2WPKH m/49'/0'/0'/0/0
+     * - BIP84 Native SegWit bech32   m/84'/0'/0'/0/0
+     * One address is never enough to cover a whole wallet; the scanner checks all of these.
+     */
+    private fun deriveBitcoinAddressSet(masterKey: org.bitcoinj.crypto.DeterministicKey): List<Pair<String, String>> {
+        val params = org.bitcoinj.params.MainNetParams.get()
+        val results = mutableListOf<Pair<String, String>>()
+
+        fun pathKey(purpose: Int): org.bitcoinj.crypto.DeterministicKey {
+            val p = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(masterKey, org.bitcoinj.crypto.ChildNumber(purpose, true))
+            val coin = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(p, org.bitcoinj.crypto.ChildNumber(0, true))
+            val account = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(coin, org.bitcoinj.crypto.ChildNumber(0, true))
+            val change = org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(account, org.bitcoinj.crypto.ChildNumber(0, false))
+            return org.bitcoinj.crypto.HDKeyDerivation.deriveChildKey(change, org.bitcoinj.crypto.ChildNumber(0, false))
+        }
+
+        // BIP44 Legacy
+        try {
+            val key44 = pathKey(44)
+            val legacy = org.bitcoinj.core.LegacyAddress.fromKey(params, key44).toString()
+            results.add("BIP44" to legacy)
+        } catch (_: Exception) { }
+
+        // BIP49 Nested SegWit (P2SH-P2WPKH)
+        try {
+            val key49 = pathKey(49)
+            val segwitKey = org.bitcoinj.script.ScriptBuilder.createP2WPKHOutputScript(key49)
+            val p2sh = org.bitcoinj.script.ScriptBuilder.createP2SHOutputScript(segwitKey)
+            val addr49 = org.bitcoinj.core.LegacyAddress.fromScriptHash(params, p2sh.pubKeyHash).toString()
+            results.add("BIP49" to addr49)
+        } catch (_: Exception) { }
+
+        // BIP84 Native SegWit
+        try {
+            val key84 = pathKey(84)
+            val addr84 = org.bitcoinj.core.SegwitAddress.fromKey(params, key84).toString()
+            results.add("BIP84" to addr84)
+        } catch (_: Exception) { }
+
+        return results
     }
 
     /** Ethereum address from EC key: Keccak-256 of uncompressed pubkey (without 0x04), last 20 bytes. */

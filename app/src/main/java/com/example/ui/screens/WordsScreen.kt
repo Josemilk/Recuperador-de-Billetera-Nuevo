@@ -158,87 +158,93 @@ fun WordsScreen(viewModel: MainViewModel, onNavigateToScanner: () -> Unit) {
         Divider()
 
         Text(
-            text = "Secuencia de Palabras (${userWords.size})",
+            text = "Cómo recuperar tu frase",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold
         )
+        Text(
+            text = "Introduce solo las palabras que recuerdas en su posición exacta (1–12). " +
+                "Deja vacías las que no recuerdas. La app no mueve ni cambia las conocidas; " +
+                "solo rellena las desconocidas y valida cada frase completa con BIP-39 (checksum).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
 
-        if (userWords.isEmpty()) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-            ) {
-                Box(modifier = Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                    Text("No hay palabras ingresadas. Ingrese palabras o cargue un archivo.")
-                }
-            }
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                userWords.forEachIndexed { index, word ->
-                    val isValid = Bip39WordList.isValidWord(word)
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (isValid) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.3f)
-                        )
+        val knownCount = userWords.count { it.isNotBlank() }
+        Text(
+            text = "Posiciones fijas (12) · conocidas: $knownCount · desconocidas: ${12 - knownCount}",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold
+        )
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            userWords.forEachIndexed { index, word ->
+                val isKnown = word.isNotBlank()
+                val isValid = !isKnown || Bip39WordList.isValidWord(word)
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = when {
+                            !isKnown -> MaterialTheme.colorScheme.surfaceVariant
+                            isValid -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                            else -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f)
+                        }
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Badge { Text("${index + 1}") }
-                                if (editIndex == index) {
-                                    OutlinedTextField(
-                                        value = editWordText,
-                                        onValueChange = { editWordText = it },
-                                        modifier = Modifier.width(140.dp),
-                                        singleLine = true
-                                    )
-                                } else {
-                                    Text(
-                                        text = word,
-                                        fontWeight = FontWeight.Medium,
-                                        color = if (isValid) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error
-                                    )
-                                }
+                        Text(
+                            text = "${index + 1}.",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.width(28.dp)
+                        )
+                        if (editIndex == index) {
+                            OutlinedTextField(
+                                value = editWordText,
+                                onValueChange = { editWordText = it },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true,
+                                label = { Text("Palabra posición ${index + 1}") }
+                            )
+                            IconButton(onClick = {
+                                viewModel.replaceWord(index, editWordText)
+                                editIndex = null
+                            }) {
+                                Icon(Icons.Default.Check, contentDescription = "Guardar")
                             }
-
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = if (isValid) "BIP-39 Válida" else "Inválida",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (isValid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                if (editIndex == index) {
-                                    IconButton(
-                                        onClick = {
-                                            viewModel.replaceWord(index, editWordText)
-                                            editIndex = null
-                                        },
-                                        modifier = Modifier.minimumInteractiveComponentSize().size(48.dp)
-                                    ) {
-                                        Icon(Icons.Default.Check, contentDescription = "Guardar", tint = MaterialTheme.colorScheme.primary)
-                                    }
-                                } else {
-                                    IconButton(
-                                        onClick = {
-                                            editIndex = index
-                                            editWordText = word
-                                        },
-                                        modifier = Modifier.minimumInteractiveComponentSize().size(48.dp)
-                                    ) {
-                                        Icon(Icons.Default.Edit, contentDescription = "Editar", tint = MaterialTheme.colorScheme.secondary)
-                                    }
+                        } else {
+                            Text(
+                                text = if (isKnown) word else "(desconocida)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f),
+                                color = if (isKnown) MaterialTheme.colorScheme.onSurface
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = when {
+                                    !isKnown -> "—"
+                                    isValid -> "OK"
+                                    else -> "NO BIP39"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = when {
+                                    !isKnown -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    isValid -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.error
                                 }
-                                IconButton(
-                                    onClick = { viewModel.removeWord(index) },
-                                    modifier = Modifier.minimumInteractiveComponentSize().size(48.dp)
-                                ) {
-                                    Icon(Icons.Default.Delete, contentDescription = "Eliminar", tint = MaterialTheme.colorScheme.error)
-                                }
+                            )
+                            IconButton(onClick = {
+                                editIndex = index
+                                editWordText = word
+                            }) {
+                                Icon(Icons.Default.Edit, contentDescription = "Editar posición")
+                            }
+                            IconButton(onClick = { viewModel.removeWord(index) }) {
+                                Icon(Icons.Default.Clear, contentDescription = "Vaciar posición")
                             }
                         }
                     }

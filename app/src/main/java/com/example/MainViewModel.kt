@@ -25,8 +25,8 @@ import java.io.InputStreamReader
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     val engine = CryptoRecoveryEngine(application)
 
-    // UI States
-    private val _userWords = MutableStateFlow<List<String>>(emptyList())
+    // UI States — 12 fixed BIP-39 positions ("" = unknown, non-empty = known locked word)
+    private val _userWords = MutableStateFlow(List(12) { "" })
     val userWords: StateFlow<List<String>> = _userWords.asStateFlow()
 
     private val _wordPack = MutableStateFlow<List<String>>(emptyList())
@@ -148,8 +148,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addUserWords(words: List<String>) {
-        _userWords.update { it + words }
+        // Fill empty slots in order without moving existing known words
+        _userWords.update { slots ->
+            val m = slots.toMutableList()
+            var wi = 0
+            for (i in m.indices) {
+                if (m[i].isBlank() && wi < words.size) {
+                    m[i] = words[wi].trim().lowercase()
+                    wi++
+                }
+            }
+            m
+        }
     }
+
+    /** Set a specific position (0..11). Empty string clears that slot. */
+    fun setWordAt(index: Int, word: String) {
+        if (index !in 0..11) return
+        _userWords.update { slots ->
+            slots.toMutableList().also { it[index] = word.trim().lowercase() }
+        }
+    }
+
 
     fun setWordPack(words: List<String>) {
         _wordPack.update { words }
@@ -160,23 +180,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun replaceWord(index: Int, newWord: String) {
-        _userWords.update { list ->
-            list.toMutableList().apply {
-                if (index in indices) set(index, newWord)
-            }
-        }
+        setWordAt(index, newWord)
     }
 
     fun removeWord(index: Int) {
-        _userWords.update { list ->
-            list.toMutableList().apply {
-                if (index in indices) removeAt(index)
-            }
-        }
+        // Clear slot only — do not shift other positions
+        setWordAt(index, "")
     }
 
     fun clearWords() {
-        _userWords.update { emptyList() }
+        _userWords.update { List(12) { "" } }
     }
 
     private fun startForegroundWork() {
@@ -268,15 +281,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * Export current valid phrases to a TXT file in app external files dir.
      * Returns the absolute path so UI can show it or share it.
      */
+    private val _lastExportPath = MutableStateFlow<String?>(null)
+    val lastExportPath: StateFlow<String?> = _lastExportPath.asStateFlow()
+
+    /**
+     * Export ALL valid phrases (from memory + Room) to a TXT file.
+     * No 400-cap. Returns absolute path or null on failure.
+     */
     fun exportValidPhrasesToTxt(): String? {
         return try {
             val ctx = getApplication<Application>()
-            val dir = ctx.getExternalFilesDir(null) ?: ctx.filesDir
+            val dir = ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS)
+                ?: ctx.getExternalFilesDir(null)
+                ?: ctx.filesDir
+            if (!dir.exists()) dir.mkdirs()
             val file = java.io.File(dir, "frases_validas_${System.currentTimeMillis()}.txt")
-            file.writeText(_validPhrases.value.joinToString("\n"))
+            // Merge in-memory + Room so nothing is missing
+            val fromMemory = _validPhrases.value
+            val all = linkedSetOf<String>()
+            all.addAll(fromMemory)
+            // Blocking load is OK — caller is UI thread; use runBlocking carefully
+            try {
+                kotlinx.coroutines.runBlocking {
+                    all.addAll(engine.loadPersistedValidPhrases())
+                }
+            } catch (_: Exception) { }
+            if (all.isEmpty()) {
+                _lastExportPath.value = null
+                return null
+            }
+            file.writeText(all.joinToString("
+"))
+            _lastExportPath.value = file.absolutePath
             file.absolutePath
         } catch (e: Exception) {
             e.printStackTrace()
+            _lastExportPath.value = null
             null
         }
     }
