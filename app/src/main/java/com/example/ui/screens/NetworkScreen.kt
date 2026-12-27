@@ -101,7 +101,7 @@ fun NetworkScreen(viewModel: MainViewModel) {
                     Text("Estado: ${item.status}", fontWeight = FontWeight.Bold)
                     Text("Fecha de Creación: ${item.createdAt}")
                     Text("Inactividad: ${item.inactivityDuration}")
-                    Text("Total de Transacciones: ${item.txCount}")
+                    Text("Total de Transacciones: ${item.txCount?.toString() ?: "desconocido"}")
                     Text("Total Recibido: ${item.totalReceived}")
                 }
             }

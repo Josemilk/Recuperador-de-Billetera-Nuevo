@@ -193,23 +193,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun startForegroundWork() {
-        val ctx = getApplication<Application>()
-        val intent = Intent(ctx, RecoveryForegroundService::class.java).apply {
-            action = RecoveryForegroundService.ACTION_START
-        }
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            ctx.startForegroundService(intent)
-        } else {
-            ctx.startService(intent)
-        }
+        RecoveryForegroundService.start(getApplication())
     }
 
     private fun stopForegroundWork() {
-        val ctx = getApplication<Application>()
-        val intent = Intent(ctx, RecoveryForegroundService::class.java).apply {
-            action = RecoveryForegroundService.ACTION_STOP
-        }
-        ctx.startService(intent)
+        RecoveryForegroundService.stop(getApplication())
     }
 
     fun toggleGeneration() {

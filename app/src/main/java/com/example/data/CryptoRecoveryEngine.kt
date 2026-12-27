@@ -1,5 +1,9 @@
 package com.example.data
 
+import com.example.data.providers.BalanceStatus
+import com.example.data.providers.BitcoinProvider
+import com.example.data.providers.ProviderRegistry
+
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
@@ -29,16 +33,21 @@ data class WalletItem(
     val phrase: String,
     val address: String,
     val balance: String,
-    val timestamp: String
+    val timestamp: String,
+    val queryStatus: String = "SUCCESS",
+    val network: String = ""
 )
 
 data class NetworkActivityItem(
     val address: String,
-    val createdAt: String,
+    val network: String = "",
+    val createdAt: String, // "desconocido" unless verified
     val status: String,
-    val inactivityDuration: String,
-    val txCount: Int,
-    val totalReceived: String
+    val inactivityDuration: String, // "desconocido" unless verified
+    val txCount: Int?,
+    val totalReceived: String,
+    val queryStatus: String = "", // SUCCESS / NETWORK_ERROR / ...
+    val balance: String = ""
 )
 
 class CryptoRecoveryEngine(private val context: Context) {
@@ -288,28 +297,66 @@ class CryptoRecoveryEngine(private val context: Context) {
 
                 for ((net, address) in targets) {
                     if (!isQuerying) break
-                    if (address.startsWith("error:")) continue
+                    if (address.startsWith("error:")) {
+                        onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Derivación fallida $net", address))
+                        continue
+                    }
                     val balanceNet = when {
-                        net.startsWith("Bitcoin") -> "Bitcoin"
+                        net.startsWith("Bitcoin/") || net == "Bitcoin" -> "Bitcoin"
                         else -> net
                     }
-                    val balance = queryMultiChainBalance(address, balanceNet)
-                    if (balance > 0.0) {
-                        balanceFoundCount++
-                        val balanceStr = "$balance ($net)"
-                        onLogUpdate(ActivityLogEntry(timeStr, "BALANCE", "¡FONDOS ENCONTRADOS ($currentIndex/$totalValid)!", "$address -> Saldo: $balanceStr"))
-                        val wallet = WalletItem(
-                            id = UUID.randomUUID().toString(),
-                            phrase = phrase,
-                            address = "$net: $address",
-                            balance = balanceStr,
-                            timestamp = timeStr
-                        )
-                        onWalletFound(wallet)
-                        sendPushNotification("¡Fondos Encontrados ($net)!", "Saldo: $balanceStr")
+                    val provider = ProviderRegistry.get(balanceNet)
+                    val result = if (provider != null) {
+                        if (!provider.isValidAddress(address) && balanceNet != "Bitcoin Cash") {
+                            com.example.data.providers.BalanceResult(
+                                BalanceStatus.INVALID_ADDRESS,
+                                address = address,
+                                network = balanceNet
+                            )
+                        } else {
+                            provider.queryBalance(address)
+                        }
                     } else {
-                        if (currentIndex <= 5 || currentIndex % 25 == 0) {
-                            onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Consulta $net [$currentIndex/$totalValid]", "$address -> 0"))
+                        // Fallback legacy path
+                        val bal = queryMultiChainBalance(address, balanceNet)
+                        if (bal < 0) com.example.data.providers.BalanceResult(BalanceStatus.NETWORK_ERROR, address = address, network = balanceNet)
+                        else if (bal > 0) com.example.data.providers.BalanceResult(BalanceStatus.SUCCESS, bal, address, balanceNet)
+                        else com.example.data.providers.BalanceResult(BalanceStatus.ZERO_BALANCE, 0.0, address, balanceNet)
+                    }
+
+                    when {
+                        result.hasPositiveBalance -> {
+                            balanceFoundCount++
+                            val balanceStr = "${result.balance} ($net)"
+                            onLogUpdate(ActivityLogEntry(timeStr, "BALANCE", "¡FONDOS ENCONTRADOS ($currentIndex/$totalValid)!", "$address -> Saldo: $balanceStr"))
+                            onWalletFound(
+                                WalletItem(
+                                    id = UUID.randomUUID().toString(),
+                                    phrase = phrase,
+                                    address = "$net: $address",
+                                    balance = balanceStr,
+                                    timestamp = timeStr,
+                                    queryStatus = result.status.name,
+                                    network = balanceNet
+                                )
+                            )
+                            sendPushNotification("¡Fondos Encontrados ($net)!", "Saldo: $balanceStr")
+                        }
+                        result.status == BalanceStatus.ZERO_BALANCE -> {
+                            if (currentIndex <= 5 || currentIndex % 25 == 0) {
+                                onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Saldo 0 verificado $net [$currentIndex/$totalValid]", address))
+                            }
+                        }
+                        else -> {
+                            // Error: never log as zero balance
+                            onLogUpdate(
+                                ActivityLogEntry(
+                                    timeStr,
+                                    "ERROR",
+                                    "${result.status} $net [$currentIndex/$totalValid]",
+                                    "${result.message.ifBlank { result.status.name }} @ $address"
+                                )
+                            )
                         }
                     }
                 }
@@ -899,27 +946,78 @@ class CryptoRecoveryEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Search among known valid phrases / derived addresses.
+     * Text match alone is NOT proof of funds.
+     * Only entries with confirmed on-chain balance are marked SUCCESS with amount.
+     */
     fun searchMatch(query: String, validPhrases: List<String>): List<WalletItem> {
         val results = mutableListOf<WalletItem>()
-        val cleanQuery = query.trim().lowercase()
+        val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) return results
-
-        val networks = listOf("Bitcoin", "Ethereum", "Bitcoin Cash", "Ethereum Classic", "Solana", "Arbitrum", "TRX", "USDT ERC-20", "USDT TRC-20")
+        val q = cleanQuery.lowercase()
+        val timeStr = dateFormat.format(Date())
 
         for (phrase in validPhrases) {
-            for (net in networks) {
-                val address = deriveMultiChainAddress(phrase, "", net)
-                if (phrase.contains(cleanQuery) || address.lowercase().contains(cleanQuery)) {
-                    results.add(
-                        WalletItem(
-                            id = UUID.randomUUID().toString(),
-                            phrase = phrase,
-                            address = "$net: $address",
-                            balance = "Coincidencia Verificada",
-                            timestamp = dateFormat.format(Date())
-                        )
-                    )
+            val phraseNorm = phrase.lowercase()
+            val phraseMatched = phraseNorm.contains(q) || phraseNorm == q
+
+            for (provider in ProviderRegistry.all()) {
+                val address = try {
+                    provider.deriveAddress(phrase, "")
+                } catch (_: Exception) {
+                    continue
                 }
+                if (address.startsWith("error:")) continue
+
+                val addressMatched = address.lowercase().contains(q) || address.equals(cleanQuery, ignoreCase = true)
+                if (!phraseMatched && !addressMatched) continue
+
+                // Candidate association only — still need balance evidence
+                val bal = provider.queryBalance(address)
+                val statusLabel = when (bal.status) {
+                    BalanceStatus.SUCCESS -> "SUCCESS"
+                    BalanceStatus.ZERO_BALANCE -> "ZERO_BALANCE"
+                    else -> bal.status.name
+                }
+                val balanceText = when {
+                    bal.hasPositiveBalance -> "${bal.balance} (${provider.networkId})"
+                    bal.status == BalanceStatus.ZERO_BALANCE -> "0 (verificado)"
+                    else -> "no confirmado: ${bal.status.name}"
+                }
+                results.add(
+                    WalletItem(
+                        id = UUID.randomUUID().toString(),
+                        phrase = phrase,
+                        address = "${provider.networkId}: $address",
+                        balance = balanceText,
+                        timestamp = timeStr,
+                        queryStatus = statusLabel,
+                        network = provider.networkId
+                    )
+                )
+            }
+        }
+        // Also allow raw address query without phrase list
+        if (results.isEmpty() && cleanQuery.length >= 15) {
+            for (provider in ProviderRegistry.all()) {
+                if (!provider.isValidAddress(cleanQuery)) continue
+                val bal = provider.queryBalance(cleanQuery)
+                results.add(
+                    WalletItem(
+                        id = UUID.randomUUID().toString(),
+                        phrase = "(dirección directa)",
+                        address = "${provider.networkId}: $cleanQuery",
+                        balance = when {
+                            bal.hasPositiveBalance -> "${bal.balance}"
+                            bal.status == BalanceStatus.ZERO_BALANCE -> "0 (verificado)"
+                            else -> "no confirmado: ${bal.status.name}"
+                        },
+                        timestamp = timeStr,
+                        queryStatus = bal.status.name,
+                        network = provider.networkId
+                    )
+                )
             }
         }
         return results
@@ -927,42 +1025,99 @@ class CryptoRecoveryEngine(private val context: Context) {
 
     fun queryNetworkActivity(query: String): NetworkActivityItem {
         val cleanQuery = query.trim()
-        val address = if (cleanQuery.length > 15) cleanQuery else deriveMultiChainAddress(cleanQuery, "", "Ethereum")
+        if (cleanQuery.isEmpty()) {
+            return NetworkActivityItem(
+                address = "",
+                createdAt = "desconocido",
+                status = "Sin consulta",
+                inactivityDuration = "desconocido",
+                txCount = null,
+                totalReceived = "desconocido",
+                queryStatus = BalanceStatus.INVALID_ADDRESS.name
+            )
+        }
 
-        return try {
-            val url = "https://api.blockcypher.com/v1/btc/main/addrs/$address"
-            val request = Request.Builder().url(url).build()
-            client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val body = response.body?.string() ?: return defaultActivity(address)
-                    val json = JSONObject(body)
-                    val txs = json.optInt("n_tx", 0)
-                    val totalRec = json.optLong("total_received", 0L).toDouble() / 100_000_000.0
-                    NetworkActivityItem(
-                        address = address,
-                        createdAt = "Bloque Validado en Red",
-                        status = if (txs > 0) "Activa (Con movimientos)" else "Inactiva / Sin movimientos",
-                        inactivityDuration = if (txs > 0) "Actividad registrada" else "Sin historial reciente",
-                        txCount = txs,
-                        totalReceived = "$totalRec Activo"
-                    )
-                } else {
-                    defaultActivity(address)
-                }
+        // Detect network from address format; do not force BTC for everything
+        val provider = detectProviderForAddress(cleanQuery)
+            ?: ProviderRegistry.get("Bitcoin")
+
+        val address = if (provider != null && provider.isValidAddress(cleanQuery)) {
+            cleanQuery
+        } else if (cleanQuery.contains(" ") && Bip39WordList.isValidMnemonic(cleanQuery)) {
+            provider?.deriveAddress(cleanQuery, "") ?: cleanQuery
+        } else {
+            cleanQuery
+        }
+
+        if (provider == null) {
+            return NetworkActivityItem(
+                address = address,
+                createdAt = "desconocido",
+                status = "Red no soportada",
+                inactivityDuration = "desconocido",
+                txCount = null,
+                totalReceived = "desconocido",
+                queryStatus = BalanceStatus.UNSUPPORTED_NETWORK.name
+            )
+        }
+
+        val act = provider.queryActivity(address)
+        val created = act.firstSeenUnix?.let { formatUnix(it) } ?: "desconocido"
+        val inactivity = when {
+            act.lastSeenUnix != null -> {
+                val days = (System.currentTimeMillis() / 1000 - act.lastSeenUnix) / 86400
+                "$days días desde última tx (verificado)"
             }
-        } catch (e: Exception) {
-            defaultActivity(address)
+            act.txCount == 0 -> "Sin transacciones (verificado)"
+            act.status == BalanceStatus.SUCCESS || act.status == BalanceStatus.ZERO_BALANCE ->
+                "desconocido (API sin timestamp)"
+            else -> "no consultable: ${act.status.name}"
+        }
+        val statusText = when (act.status) {
+            BalanceStatus.SUCCESS, BalanceStatus.ZERO_BALANCE ->
+                if (act.txCount == null) "Consulta de saldo OK; historial parcial"
+                else if (act.txCount == 0) "Sin movimientos (verificado)"
+                else "Activa (tx verificadas: ${act.txCount})"
+            BalanceStatus.NETWORK_ERROR, BalanceStatus.TIMEOUT, BalanceStatus.RPC_ERROR, BalanceStatus.RATE_LIMITED ->
+                "No se pudo consultar (${act.status.name})"
+            BalanceStatus.INVALID_ADDRESS -> "Dirección inválida"
+            else -> act.status.name
+        }
+        return NetworkActivityItem(
+            address = address,
+            network = provider.networkId,
+            createdAt = created,
+            status = statusText,
+            inactivityDuration = inactivity,
+            txCount = act.txCount,
+            totalReceived = act.totalReceived?.toString() ?: "desconocido",
+            queryStatus = act.status.name,
+            balance = act.balance?.toString() ?: ""
+        )
+    }
+
+    private fun detectProviderForAddress(address: String): com.example.data.providers.BlockchainProvider? {
+        val a = address.trim()
+        return when {
+            a.startsWith("bitcoincash:", true) || a.startsWith("q") || a.startsWith("p") ->
+                ProviderRegistry.get("Bitcoin Cash")
+            a.startsWith("0x") && a.length == 42 -> ProviderRegistry.get("Ethereum")
+            a.startsWith("T") && TronAddress.isValidAddress(a) -> ProviderRegistry.get("TRX")
+            a.startsWith("bc1") || a.startsWith("1") || a.startsWith("3") -> ProviderRegistry.get("Bitcoin")
+            SolanaAddress.isValidAddress(a) -> ProviderRegistry.get("Solana")
+            else -> null
         }
     }
 
-    private fun defaultActivity(address: String): NetworkActivityItem {
-        return NetworkActivityItem(
-            address = address,
-            createdAt = "Desconocido",
-            status = "Sin actividad en red principal",
-            inactivityDuration = "N/A",
-            txCount = 0,
-            totalReceived = "0.0"
-        )
+    private fun formatUnix(unixSec: Long): String {
+        return try {
+            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+            sdf.format(java.util.Date(unixSec * 1000))
+        } catch (_: Exception) {
+            "desconocido"
+        }
     }
+
+
 }
+
