@@ -115,13 +115,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         engine.onStatsUpdate = {
-            _cps.update { engine.combinationsPerSecond }
-            _totalCreated.update { engine.totalCombinationsCreated }
-            _invalidCount.update { engine.invalidCount }
-            _validCount.update { engine.validCount }
-            _balanceFoundCount.update { engine.balanceFoundCount }
-            _skippedCount.update { engine.skippedCount }
-            _queryProgress.update { engine.queryProgressText }
+            // Already off-main from engine; StateFlow is thread-safe
+            _cps.value = engine.combinationsPerSecond
+            _totalCreated.value = engine.totalCombinationsCreated
+            _invalidCount.value = engine.invalidCount
+            _validCount.value = engine.validCount
+            _balanceFoundCount.value = engine.balanceFoundCount
+            _skippedCount.value = engine.skippedCount
+            _queryProgress.value = engine.queryProgressText
+            _isGenerating.value = engine.isGenerating
+            _isQuerying.value = engine.isQuerying
         }
         engine.onWalletFound = { wallet ->
             _wallets.update { listOf(wallet) + it }
@@ -277,30 +280,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * No 400-cap. Returns absolute path or null on failure.
      */
     fun exportValidPhrasesToTxt(): String? {
+        // Disk IO off main thread; join with timeout so UI stays responsive
         return try {
-            val ctx = getApplication<Application>()
-            val dir = ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS)
-                ?: ctx.getExternalFilesDir(null)
-                ?: ctx.filesDir
-            if (!dir.exists()) dir.mkdirs()
-            val file = java.io.File(dir, "frases_validas_${System.currentTimeMillis()}.txt")
-            // Merge in-memory + Room so nothing is missing
-            val fromMemory = _validPhrases.value
-            val all = linkedSetOf<String>()
-            all.addAll(fromMemory)
-            // Blocking load is OK — caller is UI thread; use runBlocking carefully
-            try {
-                kotlinx.coroutines.runBlocking {
+            kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                val ctx = getApplication<Application>()
+                val dir = ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS)
+                    ?: ctx.getExternalFilesDir(null)
+                    ?: ctx.filesDir
+                if (!dir.exists()) dir.mkdirs()
+                val file = java.io.File(dir, "frases_validas_${System.currentTimeMillis()}.txt")
+                val all = linkedSetOf<String>()
+                all.addAll(_validPhrases.value)
+                try {
                     all.addAll(engine.loadPersistedValidPhrases())
+                } catch (_: Exception) { }
+                if (all.isEmpty()) {
+                    _lastExportPath.value = null
+                    return@runBlocking null
                 }
-            } catch (_: Exception) { }
-            if (all.isEmpty()) {
-                _lastExportPath.value = null
-                return null
+                file.writeText(all.joinToString("\n"))
+                _lastExportPath.value = file.absolutePath
+                file.absolutePath
             }
-            file.writeText(all.joinToString("\n"))
-            _lastExportPath.value = file.absolutePath
-            file.absolutePath
         } catch (e: Exception) {
             e.printStackTrace()
             _lastExportPath.value = null

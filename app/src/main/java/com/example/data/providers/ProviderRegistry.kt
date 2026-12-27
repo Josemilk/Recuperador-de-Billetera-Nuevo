@@ -278,12 +278,15 @@ abstract class EvmProvider(
     }
 
     private fun ethChainId(endpoint: String): Long? {
+        ProviderHttp.getCachedChainId(endpoint)?.let { return it }
         val payload = """{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}"""
         return when (val o = ProviderHttp.postJson(endpoint, payload)) {
             is HttpOutcome.Ok -> {
                 try {
                     val hex = JSONObject(o.body).optString("result", "")
-                    hex.removePrefix("0x").toLongOrNull(16)
+                    val id = hex.removePrefix("0x").toLongOrNull(16)
+                    if (id != null) ProviderHttp.putCachedChainId(endpoint, id)
+                    id
                 } catch (_: Exception) {
                     null
                 }
@@ -292,6 +295,24 @@ abstract class EvmProvider(
         }
     }
 }
+
+/** Cached balance query — skips HTTP when a definitive result is still fresh. */
+fun BlockchainProvider.queryBalanceCached(address: String): BalanceResult {
+    ProviderHttp.getCachedBalance(networkId, address)?.let { return it }
+    val result = queryBalance(address)
+    ProviderHttp.putCachedBalance(networkId, address, result)
+    return result
+}
+
+/** Cached address derivation — same mnemonic always yields same address. */
+fun BlockchainProvider.deriveAddressCached(mnemonic: String, passphrase: String = ""): String {
+    val key = "$networkId|${mnemonic.trim().lowercase()}|$passphrase"
+    ProviderHttp.getCachedAddress(key)?.let { return it }
+    val addr = deriveAddress(mnemonic, passphrase)
+    ProviderHttp.putCachedAddress(key, addr)
+    return addr
+}
+
 
 object EthereumProvider : EvmProvider(
     "Ethereum", 60, 1L,

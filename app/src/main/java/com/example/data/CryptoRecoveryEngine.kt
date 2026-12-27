@@ -3,6 +3,9 @@ package com.example.data
 import com.example.data.providers.BalanceStatus
 import com.example.data.providers.BitcoinProvider
 import com.example.data.providers.ProviderRegistry
+import com.example.data.providers.ProviderHttp
+import com.example.data.providers.deriveAddressCached
+import com.example.data.providers.queryBalanceCached
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -51,10 +54,8 @@ data class NetworkActivityItem(
 )
 
 class CryptoRecoveryEngine(private val context: Context) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-        .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
-        .build()
+    // Reuse ProviderHttp connection pool — no second pool of sockets
+    private val client get() = com.example.data.providers.ProviderHttp.client
     private val dateFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val db = PhraseDatabase.getInstance(context)
     private val dao = db.phraseDao()
@@ -73,6 +74,8 @@ class CryptoRecoveryEngine(private val context: Context) {
     // Small in-memory cache of recent hashes for speed; authoritative store is Room (no cap).
     private val recentHashCache = mutableSetOf<String>()
     private val CACHE_SOFT_LIMIT = 200_000
+    private val pendingHashBatch = mutableListOf<SeenHashEntity>()
+    @Volatile private var lastSequenceUiMs = 0L
 
     var onSequenceUpdate: (String) -> Unit = {}
     var onLogUpdate: (ActivityLogEntry) -> Unit = {}
@@ -192,47 +195,71 @@ class CryptoRecoveryEngine(private val context: Context) {
                 }
                 if (alreadySeen) {
                     skippedCount++
-                    // still update CPS window
                 } else {
                     recentHashCache.add(phraseHash)
                     if (recentHashCache.size > CACHE_SOFT_LIMIT) {
                         val drop = recentHashCache.take(CACHE_SOFT_LIMIT / 4)
                         recentHashCache.removeAll(drop.toSet())
                     }
-                    dao.insertHash(SeenHashEntity(phraseHash))
+                    // Batch pending hash inserts every 32 to cut SQLite write overhead
+                    pendingHashBatch.add(SeenHashEntity(phraseHash))
+                    if (pendingHashBatch.size >= 32) {
+                        dao.insertHashes(pendingHashBatch.toList())
+                        pendingHashBatch.clear()
+                    }
 
-                    onSequenceUpdate(phraseStr)
+                    // Sequence UI at most ~10/s
+                    if (System.currentTimeMillis() - lastSequenceUiMs >= 100L) {
+                        lastSequenceUiMs = System.currentTimeMillis()
+                        onSequenceUpdate(phraseStr)
+                    }
 
                     val isValidBip39 = Bip39WordList.isValidMnemonic(phraseList)
-                    val timeStr = dateFormat.format(Date())
 
                     if (isValidBip39) {
                         validCount++
                         dao.insertValidPhrase(ValidPhraseEntity(phraseStr))
-                        onLogUpdate(ActivityLogEntry(timeStr, "VALID", "Valid BIP-39 phrase (checksum OK)", phraseStr))
+                        onLogUpdate(
+                            ActivityLogEntry(
+                                dateFormat.format(Date()),
+                                "VALID",
+                                "Valid BIP-39 phrase (checksum OK)",
+                                phraseStr
+                            )
+                        )
                     } else {
                         invalidCount++
-                        // Only log a sample of invalids to avoid flooding UI
-                        if (invalidCount <= 20L || invalidCount % 100L == 0L) {
-                            onLogUpdate(ActivityLogEntry(timeStr, "INVALID", "Invalid BIP-39 (checksum fail)", phraseStr))
+                        if (invalidCount <= 10L || invalidCount % 250L == 0L) {
+                            onLogUpdate(
+                                ActivityLogEntry(
+                                    dateFormat.format(Date()),
+                                    "INVALID",
+                                    "Invalid BIP-39 (checksum fail)",
+                                    phraseStr
+                                )
+                            )
                         }
                     }
                 }
 
                 val now = System.currentTimeMillis()
                 if (now - windowStart >= 1000L) {
+                    // Flush leftover hash batch each second
+                    if (pendingHashBatch.isNotEmpty()) {
+                        dao.insertHashes(pendingHashBatch.toList())
+                        pendingHashBatch.clear()
+                    }
                     combinationsPerSecond = windowCount
                     windowCount = 0
                     windowStart = now
-                    // Progress 0..1 based on combinations vs estimate (informational)
                     val prog = if (spaceEstimate <= 0) 0.0 else (totalCombinationsCreated / spaceEstimate).coerceIn(0.0, 1.0)
-                    queryProgressText = "gen ${(prog * 100).toInt()}%"
+                    queryProgressText = "gen ${(prog * 100).toInt()}% · $combinationsPerSecond/s"
                     onStatsUpdate()
                 }
 
-                // Yield without artificial throttle when possible; tiny delay keeps UI responsive
-                if (totalCombinationsCreated % 50L == 0L) {
-                    delay(1)
+                // Cooperative yield every 64 iterations (no fixed sleep)
+                if (totalCombinationsCreated % 64L == 0L) {
+                    yield()
                 }
             }
         }
@@ -251,6 +278,15 @@ class CryptoRecoveryEngine(private val context: Context) {
     fun pauseGeneration() {
         isGenerating = false
         generationJob?.cancel()
+        // Best-effort flush of pending seen hashes
+        try {
+            kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                if (pendingHashBatch.isNotEmpty()) {
+                    dao.insertHashes(pendingHashBatch.toList())
+                    pendingHashBatch.clear()
+                }
+            }
+        } catch (_: Exception) { }
     }
 
     fun startBlockchainQuery(validPhrases: List<String>, passphrase: String) {
@@ -295,71 +331,80 @@ class CryptoRecoveryEngine(private val context: Context) {
                     }
                 }
 
-                for ((net, address) in targets) {
-                    if (!isQuerying) break
-                    if (address.startsWith("error:")) {
-                        onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Derivación fallida $net", address))
-                        continue
-                    }
-                    val balanceNet = when {
-                        net.startsWith("Bitcoin/") || net == "Bitcoin" -> "Bitcoin"
-                        else -> net
-                    }
-                    val provider = ProviderRegistry.get(balanceNet)
-                    val result = if (provider != null) {
-                        if (!provider.isValidAddress(address) && balanceNet != "Bitcoin Cash") {
-                            com.example.data.providers.BalanceResult(
-                                BalanceStatus.INVALID_ADDRESS,
-                                address = address,
-                                network = balanceNet
-                            )
-                        } else {
-                            provider.queryBalance(address)
+                // Limited parallel checks per phrase (crypto unchanged; HTTP concurrency controlled)
+                val semaphore = kotlinx.coroutines.sync.Semaphore(3)
+                val jobs = targets.map { (net, address) ->
+                    async(Dispatchers.IO) {
+                        if (!isQuerying) return@async
+                        if (address.startsWith("error:")) {
+                            onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Derivación fallida $net", address))
+                            return@async
                         }
-                    } else {
-                        // Fallback legacy path
-                        val bal = queryMultiChainBalance(address, balanceNet)
-                        if (bal < 0) com.example.data.providers.BalanceResult(BalanceStatus.NETWORK_ERROR, address = address, network = balanceNet)
-                        else if (bal > 0) com.example.data.providers.BalanceResult(BalanceStatus.SUCCESS, bal, address, balanceNet)
-                        else com.example.data.providers.BalanceResult(BalanceStatus.ZERO_BALANCE, 0.0, address, balanceNet)
-                    }
-
-                    when {
-                        result.hasPositiveBalance -> {
-                            balanceFoundCount++
-                            val balanceStr = "${result.balance} ($net)"
-                            onLogUpdate(ActivityLogEntry(timeStr, "BALANCE", "¡FONDOS ENCONTRADOS ($currentIndex/$totalValid)!", "$address -> Saldo: $balanceStr"))
-                            onWalletFound(
-                                WalletItem(
-                                    id = UUID.randomUUID().toString(),
-                                    phrase = phrase,
-                                    address = "$net: $address",
-                                    balance = balanceStr,
-                                    timestamp = timeStr,
-                                    queryStatus = result.status.name,
-                                    network = balanceNet
-                                )
-                            )
-                            sendPushNotification("¡Fondos Encontrados ($net)!", "Saldo: $balanceStr")
-                        }
-                        result.status == BalanceStatus.ZERO_BALANCE -> {
-                            if (currentIndex <= 5 || currentIndex % 25 == 0) {
-                                onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Saldo 0 verificado $net [$currentIndex/$totalValid]", address))
+                        semaphore.acquire()
+                        try {
+                            val balanceNet = when {
+                                net.startsWith("Bitcoin/") || net == "Bitcoin" -> "Bitcoin"
+                                else -> net
                             }
-                        }
-                        else -> {
-                            // Error: never log as zero balance
-                            onLogUpdate(
-                                ActivityLogEntry(
-                                    timeStr,
-                                    "ERROR",
-                                    "${result.status} $net [$currentIndex/$totalValid]",
-                                    "${result.message.ifBlank { result.status.name }} @ $address"
-                                )
-                            )
+                            val provider = ProviderRegistry.get(balanceNet)
+                            val result = if (provider != null) {
+                                if (!provider.isValidAddress(address) && balanceNet != "Bitcoin Cash") {
+                                    com.example.data.providers.BalanceResult(
+                                        BalanceStatus.INVALID_ADDRESS,
+                                        address = address,
+                                        network = balanceNet
+                                    )
+                                } else {
+                                    provider.queryBalanceCached(address)
+                                }
+                            } else {
+                                val bal = queryMultiChainBalance(address, balanceNet)
+                                when {
+                                    bal < 0 -> com.example.data.providers.BalanceResult(BalanceStatus.NETWORK_ERROR, address = address, network = balanceNet)
+                                    bal > 0 -> com.example.data.providers.BalanceResult(BalanceStatus.SUCCESS, bal, address, balanceNet)
+                                    else -> com.example.data.providers.BalanceResult(BalanceStatus.ZERO_BALANCE, 0.0, address, balanceNet)
+                                }
+                            }
+                            when {
+                                result.hasPositiveBalance -> {
+                                    balanceFoundCount++
+                                    val balanceStr = "${result.balance} ($net)"
+                                    onLogUpdate(ActivityLogEntry(timeStr, "BALANCE", "¡FONDOS ENCONTRADOS ($currentIndex/$totalValid)!", "$address -> $balanceStr"))
+                                    onWalletFound(
+                                        WalletItem(
+                                            id = UUID.randomUUID().toString(),
+                                            phrase = phrase,
+                                            address = "$net: $address",
+                                            balance = balanceStr,
+                                            timestamp = timeStr,
+                                            queryStatus = result.status.name,
+                                            network = balanceNet
+                                        )
+                                    )
+                                    sendPushNotification("¡Fondos Encontrados ($net)!", "Saldo: $balanceStr")
+                                }
+                                result.status == BalanceStatus.ZERO_BALANCE -> {
+                                    if (currentIndex <= 5 || currentIndex % 25 == 0) {
+                                        onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Saldo 0 verificado $net [$currentIndex/$totalValid]", address))
+                                    }
+                                }
+                                else -> {
+                                    onLogUpdate(
+                                        ActivityLogEntry(
+                                            timeStr,
+                                            "ERROR",
+                                            "${result.status} $net [$currentIndex/$totalValid]",
+                                            "${result.message.ifBlank { result.status.name }} @ $address"
+                                        )
+                                    )
+                                }
+                            }
+                        } finally {
+                            semaphore.release()
                         }
                     }
                 }
+                jobs.awaitAll()
 
                 onStatsUpdate()
             }
@@ -388,6 +433,8 @@ class CryptoRecoveryEngine(private val context: Context) {
         combinationsPerSecond = 0
         queryProgressText = "0 / 0"
         recentHashCache.clear()
+        pendingHashBatch.clear()
+        ProviderHttp.clearSessionCaches()
         // Room DB is NOT cleared: hashes and valid phrases persist across sessions
         lastQueryIndex = 0
         onStatsUpdate()
@@ -964,7 +1011,7 @@ class CryptoRecoveryEngine(private val context: Context) {
 
             for (provider in ProviderRegistry.all()) {
                 val address = try {
-                    provider.deriveAddress(phrase, "")
+                    provider.deriveAddressCached(phrase, "")
                 } catch (_: Exception) {
                     continue
                 }
@@ -974,7 +1021,7 @@ class CryptoRecoveryEngine(private val context: Context) {
                 if (!phraseMatched && !addressMatched) continue
 
                 // Candidate association only — still need balance evidence
-                val bal = provider.queryBalance(address)
+                val bal = provider.queryBalanceCached(address)
                 val statusLabel = when (bal.status) {
                     BalanceStatus.SUCCESS -> "SUCCESS"
                     BalanceStatus.ZERO_BALANCE -> "ZERO_BALANCE"
@@ -1044,7 +1091,7 @@ class CryptoRecoveryEngine(private val context: Context) {
         val address = if (provider != null && provider.isValidAddress(cleanQuery)) {
             cleanQuery
         } else if (cleanQuery.contains(" ") && Bip39WordList.isValidMnemonic(cleanQuery)) {
-            provider?.deriveAddress(cleanQuery, "") ?: cleanQuery
+            provider?.deriveAddressCached(cleanQuery, "") ?: cleanQuery
         } else {
             cleanQuery
         }
