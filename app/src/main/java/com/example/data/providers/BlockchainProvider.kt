@@ -61,19 +61,40 @@ object ProviderHttp {
     private const val ADDRESS_CACHE_MAX = 8_000
 
     private val activeHttp = AtomicInteger(0)
-    const val MAX_CONCURRENT_HTTP = 6
+    const val MAX_CONCURRENT_HTTP = 4
 
+    /** Per-key mutex so concurrent workers cannot stampede the same provider. */
+    private val rateLocks = ConcurrentHashMap<String, Any>()
+
+    /**
+     * Enforce minimum gap between calls for a given provider key.
+     * Synchronized per key; also records optional Retry-After penalties.
+     */
     fun respectRateLimit(key: String, minGapMs: Long) {
-        val last = lastRequestMs[key] ?: 0L
-        val wait = minGapMs - (System.currentTimeMillis() - last)
-        if (wait > 0) {
-            try {
-                Thread.sleep(wait)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+        val lock = rateLocks.getOrPut(key) { Any() }
+        synchronized(lock) {
+            val now = System.currentTimeMillis()
+            val last = lastRequestMs[key] ?: 0L
+            val wait = minGapMs - (now - last)
+            if (wait > 0) {
+                try {
+                    Thread.sleep(wait)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
             }
+            lastRequestMs[key] = System.currentTimeMillis()
         }
-        lastRequestMs[key] = System.currentTimeMillis()
+    }
+
+    /** Apply Retry-After / backoff penalty so the next call waits longer. */
+    fun penalizeProvider(key: String, extraWaitMs: Long) {
+        val lock = rateLocks.getOrPut(key) { Any() }
+        synchronized(lock) {
+            val until = System.currentTimeMillis() + extraWaitMs.coerceAtLeast(0L)
+            val cur = lastRequestMs[key] ?: 0L
+            if (until > cur) lastRequestMs[key] = until
+        }
     }
 
     fun beginRequest(key: String): Boolean = inFlight.add(key)

@@ -162,32 +162,130 @@ object BitcoinCashProvider : BlockchainProvider {
     override fun isValidAddress(address: String): Boolean = CashAddr.isValid(address)
 
     override fun queryBalance(address: String): BalanceResult {
-        if (!isValidAddress(address) && !address.startsWith("bitcoincash:")) {
-            return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId)
-        }
-        if (!CashAddr.isValid(address) && !address.startsWith("bitcoincash:", true)) {
+        if (!CashAddr.isValid(address)) {
             return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId, "Invalid CashAddr")
         }
-        val apiAddr = CashAddr.forApi(address)
-        ProviderHttp.respectRateLimit("Bitcoin Cash", 400)
-        val outcome = ProviderHttp.withRetries {
-            ProviderHttp.get(
-                "https://api.blockcypher.com/v1/bch/main/addrs/$apiAddr/balance",
-                mapOf("User-Agent" to "SeedRecovery/1.0")
-            )
+        val cashAddr = CashAddr.forApi(address)
+        val errors = mutableListOf<String>()
+
+        // 1) Blockchair (documents BCH mainnet + CashAddr)
+        ProviderHttp.respectRateLimit("BCH-blockchair", 500)
+        when (val o = ProviderHttp.get(
+            "https://api.blockchair.com/bitcoin-cash/dashboards/address/$cashAddr",
+            mapOf("User-Agent" to "SeedRecovery/1.0")
+        )) {
+            is HttpOutcome.Ok -> {
+                try {
+                    val json = JSONObject(o.body)
+                    if (json.has("data")) {
+                        val data = json.getJSONObject("data")
+                        // Key may be with or without prefix
+                        val key = data.keys().asSequence().firstOrNull()
+                        if (key != null) {
+                            val entry = data.getJSONObject(key)
+                            val addrObj = entry.optJSONObject("address")
+                            if (addrObj != null && addrObj.has("balance")) {
+                                val sat = BigInteger.valueOf(addrObj.getLong("balance"))
+                                val status = if (sat > BigInteger.ZERO) BalanceStatus.SUCCESS else BalanceStatus.ZERO_BALANCE
+                                return BalanceResult.fromRaw(status, sat, 8, address, networkId, "blockchair")
+                            }
+                        }
+                        errors.add("blockchair: incomplete data")
+                    } else {
+                        errors.add("blockchair: no data field")
+                    }
+                } catch (e: Exception) {
+                    errors.add("blockchair: ${e.message?.take(40)}")
+                }
+            }
+            is HttpOutcome.RateLimited -> {
+                ProviderHttp.penalizeProvider("BCH-blockchair", (o.retryAfterSec ?: 5) * 1000L)
+                errors.add("blockchair: RATE_LIMITED")
+            }
+            else -> errors.add("blockchair: $o".take(80))
         }
-        return mapUtxoBalance(outcome, address, networkId, 8)
+
+        // 2) Fullstack.cash ElectrumX balance (public tier)
+        ProviderHttp.respectRateLimit("BCH-fullstack", 500)
+        val fsUrl = "https://api.fullstack.cash/v5/electrumx/balance/$cashAddr"
+        when (val o = ProviderHttp.get(fsUrl, mapOf("User-Agent" to "SeedRecovery/1.0"))) {
+            is HttpOutcome.Ok -> {
+                try {
+                    val json = JSONObject(o.body)
+                    // { success:true, balance:{ confirmed:N, unconfirmed:N } } or similar
+                    val balObj = json.optJSONObject("balance")
+                    if (balObj != null && (balObj.has("confirmed") || balObj.has("unconfirmed"))) {
+                        val conf = if (balObj.has("confirmed")) balObj.getLong("confirmed") else 0L
+                        val unconf = if (balObj.has("unconfirmed")) balObj.getLong("unconfirmed") else 0L
+                        val sat = BigInteger.valueOf(conf + unconf)
+                        val status = if (sat > BigInteger.ZERO) BalanceStatus.SUCCESS else BalanceStatus.ZERO_BALANCE
+                        return BalanceResult.fromRaw(status, sat, 8, address, networkId, "fullstack.cash")
+                    }
+                    // alternate shape: { confirmed, unconfirmed } at root
+                    if (json.has("confirmed")) {
+                        val sat = BigInteger.valueOf(json.getLong("confirmed") + json.optLong("unconfirmed", 0L))
+                        val status = if (sat > BigInteger.ZERO) BalanceStatus.SUCCESS else BalanceStatus.ZERO_BALANCE
+                        return BalanceResult.fromRaw(status, sat, 8, address, networkId, "fullstack.cash")
+                    }
+                    errors.add("fullstack: incomplete balance payload")
+                } catch (e: Exception) {
+                    errors.add("fullstack: ${e.message?.take(40)}")
+                }
+            }
+            is HttpOutcome.RateLimited -> {
+                ProviderHttp.penalizeProvider("BCH-fullstack", (o.retryAfterSec ?: 5) * 1000L)
+                errors.add("fullstack: RATE_LIMITED")
+            }
+            else -> errors.add("fullstack: $o".take(80))
+        }
+
+        // All providers failed — never invent zero
+        val allRate = errors.all { "RATE_LIMITED" in it }
+        return BalanceResult.error(
+            if (allRate) BalanceStatus.RATE_LIMITED else BalanceStatus.NETWORK_ERROR,
+            address, networkId,
+            errors.joinToString(" | ").take(240)
+        )
     }
 
     override fun queryActivity(address: String): ActivityResult {
-        ProviderHttp.respectRateLimit("BCH-act", 400)
-        val outcome = ProviderHttp.withRetries {
-            ProviderHttp.get(
-                "https://api.blockcypher.com/v1/bch/main/addrs/$address",
-                mapOf("User-Agent" to "SeedRecovery/1.0")
-            )
+        if (!CashAddr.isValid(address)) {
+            return ActivityResult(BalanceStatus.INVALID_ADDRESS, address, networkId, message = "Invalid CashAddr")
         }
-        return mapBlockCypherActivity(outcome, address, networkId, 8)
+        val cashAddr = CashAddr.forApi(address)
+        ProviderHttp.respectRateLimit("BCH-blockchair-act", 500)
+        return when (val o = ProviderHttp.get(
+            "https://api.blockchair.com/bitcoin-cash/dashboards/address/$cashAddr",
+            mapOf("User-Agent" to "SeedRecovery/1.0")
+        )) {
+            is HttpOutcome.Ok -> {
+                try {
+                    val json = JSONObject(o.body)
+                    val data = json.optJSONObject("data")
+                    val key = data?.keys()?.asSequence()?.firstOrNull()
+                    val addrObj = if (key != null) data.getJSONObject(key).optJSONObject("address") else null
+                    if (addrObj == null) {
+                        ActivityResult(BalanceStatus.INVALID_RESPONSE, address, networkId, message = "Incomplete blockchair activity")
+                    } else {
+                        val bal = if (addrObj.has("balance")) BigDecimal(addrObj.getLong("balance")).movePointLeft(8) else null
+                        val received = if (addrObj.has("received")) BigDecimal(addrObj.getLong("received")).movePointLeft(8) else null
+                        val nTx = if (addrObj.has("transaction_count")) addrObj.getInt("transaction_count") else null
+                        ActivityResult(
+                            status = BalanceStatus.SUCCESS,
+                            address = address,
+                            network = networkId,
+                            txCount = nTx,
+                            totalReceived = received,
+                            balance = bal,
+                            message = "blockchair"
+                        )
+                    }
+                } catch (e: Exception) {
+                    ActivityResult(BalanceStatus.INVALID_RESPONSE, address, networkId, message = e.message ?: "")
+                }
+            }
+            else -> ActivityResult(o.toBalanceStatus(), address, networkId, message = o.toString().take(80))
+        }
     }
 }
 
@@ -216,53 +314,85 @@ abstract class EvmProvider(
         if (!isValidAddress(address)) {
             return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId)
         }
-        ProviderHttp.respectRateLimit(networkId, 280)
+        val errors = mutableListOf<String>()
+        var sawRateLimit = false
         for (endpoint in endpoints) {
-            val cid = ethChainId(endpoint) ?: continue
-            if (cid != chainId) continue
+            val host = endpoint.substringAfter("://").substringBefore("/")
+            ProviderHttp.respectRateLimit("EVM-$host", 320)
+            val cid = ethChainId(endpoint)
+            if (cid == null) {
+                errors.add("$host: chainId unavailable")
+                continue
+            }
+            if (cid != chainId) {
+                errors.add("$host: wrong chainId=$cid expected=$chainId")
+                continue
+            }
             val payload =
                 """{"jsonrpc":"2.0","method":"eth_getBalance","params":["$address","latest"],"id":1}"""
-            val outcome = ProviderHttp.withRetries {
-                ProviderHttp.postJson(endpoint, payload)
-            }
+            // Single attempt per endpoint; failover handles redundancy (avoid hammering)
+            val outcome = ProviderHttp.postJson(endpoint, payload)
             when (outcome) {
                 is HttpOutcome.Ok -> {
                     try {
                         val json = JSONObject(outcome.body)
                         if (json.has("error")) {
-                            return BalanceResult.error(
-                                BalanceStatus.RPC_ERROR, address, networkId,
-                                json.optJSONObject("error")?.toString()?.take(120) ?: "rpc error"
-                            )
+                            val errMsg = json.optJSONObject("error")?.toString()?.take(100) ?: "rpc error"
+                            // Rate-limit often appears as JSON-RPC error code -32005 / message
+                            val lower = errMsg.lowercase()
+                            if ("rate" in lower || "limit" in lower || "429" in lower || "-32005" in lower) {
+                                sawRateLimit = true
+                                ProviderHttp.penalizeProvider("EVM-$host", 5_000L)
+                                errors.add("$host: RATE_LIMITED $errMsg")
+                                continue
+                            }
+                            errors.add("$host: RPC $errMsg")
+                            continue
                         }
                         if (!json.has("result") || json.isNull("result")) {
-                            return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Missing result")
+                            errors.add("$host: missing result")
+                            continue
                         }
                         val hex = json.getString("result")
                         if (hex.isBlank() || hex == "null") {
-                            return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Empty result")
+                            errors.add("$host: empty result")
+                            continue
                         }
                         val wei = hex.removePrefix("0x").toBigIntegerOrNull(16)
-                            ?: return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Invalid hex balance")
-                        val status = if (wei > BigInteger.ZERO) BalanceStatus.SUCCESS else BalanceStatus.ZERO_BALANCE
-                        return BalanceResult.fromRaw(status, wei, 18, address, networkId)
-                    } catch (e: Exception) {
-                        return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, e.message ?: "")
-                    }
-                }
-                else -> {
-                    val st = outcome.toBalanceStatus()
-                    if (st != BalanceStatus.SUCCESS) {
-                        // try next endpoint unless rate limited hard
-                        if (st == BalanceStatus.RATE_LIMITED) {
-                            return BalanceResult.error(st, address, networkId, "rate limited")
+                        if (wei == null) {
+                            errors.add("$host: invalid hex")
+                            continue
                         }
+                        val status = if (wei > BigInteger.ZERO) BalanceStatus.SUCCESS else BalanceStatus.ZERO_BALANCE
+                        return BalanceResult.fromRaw(status, wei, 18, address, networkId, "rpc=$host")
+                    } catch (e: Exception) {
+                        errors.add("$host: ${e.message?.take(40)}")
                         continue
                     }
                 }
+                is HttpOutcome.RateLimited -> {
+                    sawRateLimit = true
+                    val wait = (outcome.retryAfterSec ?: 5) * 1000L
+                    ProviderHttp.penalizeProvider("EVM-$host", wait)
+                    errors.add("$host: HTTP 429 retry-after=${outcome.retryAfterSec}")
+                    continue
+                }
+                is HttpOutcome.Timeout -> {
+                    errors.add("$host: TIMEOUT")
+                    continue
+                }
+                else -> {
+                    errors.add("$host: ${outcome.toString().take(60)}")
+                    continue
+                }
             }
         }
-        return BalanceResult.error(BalanceStatus.NETWORK_ERROR, address, networkId, "All RPC endpoints failed")
+        val status = when {
+            sawRateLimit && errors.all { "RATE_LIMITED" in it || "429" in it } -> BalanceStatus.RATE_LIMITED
+            sawRateLimit -> BalanceStatus.RATE_LIMITED
+            else -> BalanceStatus.NETWORK_ERROR
+        }
+        return BalanceResult.error(status, address, networkId, errors.joinToString(" | ").take(280))
     }
 
     override fun queryActivity(address: String): ActivityResult {
@@ -325,12 +455,24 @@ fun BlockchainProvider.deriveAddressCached(mnemonic: String, passphrase: String 
 
 object EthereumProvider : EvmProvider(
     "Ethereum", 60, 1L,
-    listOf("https://cloudflare-eth.com", "https://rpc.ankr.com/eth", "https://ethereum.publicnode.com")
+    listOf(
+        "https://ethereum.publicnode.com",
+        "https://1rpc.io/eth",
+        "https://rpc.ankr.com/eth",
+        "https://cloudflare-eth.com",
+        "https://eth.llamarpc.com"
+    )
 )
 
 object EthereumClassicProvider : EvmProvider(
     "Ethereum Classic", 61, 61L,
-    listOf("https://etc.rivet.link", "https://rpc.ankr.com/etc", "https://etc.mytokenpocket.vip")
+    listOf(
+        "https://etc.blockscout.com/api/eth-rpc",
+        "https://etc.rivet.link",
+        "https://rpc.ankr.com/etc",
+        "https://geth-at.etc-network.info",
+        "https://etc.etcdesktop.com"
+    )
 )
 
 object ArbitrumProvider : EvmProvider(
@@ -474,43 +616,102 @@ object UsdtErc20Provider : BlockchainProvider {
             return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId)
         }
         val holder = address.removePrefix("0x").removePrefix("0X").lowercase()
+        if (holder.length != 40) {
+            return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId, "Bad hex length")
+        }
+        // balanceOf(address) selector + padded address
         val data = "0x70a08231000000000000000000000000$holder"
-        val call = JSONObject().put("to", token.contract).put("data", data)
+        val callObj = JSONObject()
+            .put("to", token.contract)
+            .put("data", data)
         val payload = JSONObject()
             .put("jsonrpc", "2.0")
             .put("method", "eth_call")
-            .put("params", JSONArray().put(call).put("latest"))
+            .put("params", JSONArray().put(callObj).put("latest"))
             .put("id", 1)
             .toString()
-        ProviderHttp.respectRateLimit(networkId, 300)
-        for (ep in token.rpcEndpoints) {
-            when (val o = ProviderHttp.withRetries { ProviderHttp.postJson(ep, payload) }) {
+
+        val errors = mutableListOf<String>()
+        var sawRateLimit = false
+        for (endpoint in token.rpcEndpoints) {
+            val host = endpoint.substringAfter("://").substringBefore("/")
+            ProviderHttp.respectRateLimit("USDT-$host", 350)
+            // Verify chain before calling contract
+            val cid = run {
+                ProviderHttp.getCachedChainId(endpoint) ?: run {
+                    val cidPayload = """{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}"""
+                    when (val o = ProviderHttp.postJson(endpoint, cidPayload)) {
+                        is HttpOutcome.Ok -> {
+                            try {
+                                val hex = JSONObject(o.body).optString("result", "")
+                                val id = hex.removePrefix("0x").toLongOrNull(16)
+                                if (id != null) ProviderHttp.putCachedChainId(endpoint, id)
+                                id
+                            } catch (_: Exception) { null }
+                        }
+                        else -> null
+                    }
+                }
+            }
+            if (cid == null) {
+                errors.add("$host: chainId unavailable")
+                continue
+            }
+            if (cid != token.chainId) {
+                errors.add("$host: wrong chainId=$cid expected=${token.chainId}")
+                continue
+            }
+            when (val o = ProviderHttp.postJson(endpoint, payload)) {
                 is HttpOutcome.Ok -> {
                     try {
                         val json = JSONObject(o.body)
                         if (json.has("error")) {
-                            return BalanceResult.error(BalanceStatus.RPC_ERROR, address, networkId, "eth_call error")
+                            val errMsg = json.optJSONObject("error")?.toString()?.take(120) ?: "rpc error"
+                            val lower = errMsg.lowercase()
+                            if ("rate" in lower || "limit" in lower || "429" in lower || "-32005" in lower) {
+                                sawRateLimit = true
+                                ProviderHttp.penalizeProvider("USDT-$host", 5_000L)
+                                errors.add("$host: RATE_LIMITED $errMsg")
+                                continue
+                            }
+                            errors.add("$host: eth_call $errMsg")
+                            continue
                         }
                         if (!json.has("result") || json.isNull("result")) {
-                            return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Missing result")
+                            errors.add("$host: missing result")
+                            continue
                         }
                         val hex = json.getString("result")
                         if (hex.isBlank() || hex == "null") {
-                            return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Empty result")
+                            errors.add("$host: empty result")
+                            continue
                         }
-                        // "0x" or "0x0..." with all zeros is a valid zero balance from eth_call
                         val raw = hex.removePrefix("0x").ifEmpty { "0" }.toBigIntegerOrNull(16)
-                            ?: return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Invalid hex")
+                        if (raw == null) {
+                            errors.add("$host: invalid hex")
+                            continue
+                        }
                         val status = if (raw > BigInteger.ZERO) BalanceStatus.SUCCESS else BalanceStatus.ZERO_BALANCE
-                        return BalanceResult.fromRaw(status, raw, token.decimals, address, networkId)
+                        return BalanceResult.fromRaw(status, raw, token.decimals, address, networkId, "usdt@$host")
                     } catch (e: Exception) {
-                        return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, e.message ?: "")
+                        errors.add("$host: ${e.message?.take(40)}")
+                        continue
                     }
                 }
-                else -> continue
+                is HttpOutcome.RateLimited -> {
+                    sawRateLimit = true
+                    ProviderHttp.penalizeProvider("USDT-$host", (o.retryAfterSec ?: 5) * 1000L)
+                    errors.add("$host: HTTP 429")
+                    continue
+                }
+                else -> {
+                    errors.add("$host: ${o.toString().take(60)}")
+                    continue
+                }
             }
         }
-        return BalanceResult.error(BalanceStatus.NETWORK_ERROR, address, networkId)
+        val st = if (sawRateLimit) BalanceStatus.RATE_LIMITED else BalanceStatus.NETWORK_ERROR
+        return BalanceResult.error(st, address, networkId, errors.joinToString(" | ").take(280))
     }
 
     override fun queryActivity(address: String): ActivityResult {
