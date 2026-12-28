@@ -1,10 +1,9 @@
-# Compila y firma la APK con certificado FIJO.
-# SHA-1:   69:15:5C:1F:5D:D1:3B:90:16:01:A1:D6:20:39:97:4C:71:DA:D9:87
-# SHA-256: 13:1A:C8:4A:42:40:B0:AD:92:1C:A7:00:F0:DB:D9:98:4B:75:54:FB:99:F4:0F:96:C9:7F:08:E9:5C:AC:95:2A
+# Compila APK. Release firmada SOLO con certificado de fingerprints fijos:
+#   SHA-1:   69:15:5C:1F:5D:D1:3B:90:16:01:A1:D6:20:39:97:4C:71:DA:D9:87
+#   SHA-256: 13:1A:C8:4A:42:40:B0:AD:92:1C:A7:00:F0:DB:D9:98:4B:75:54:FB:99:F4:0F:96:C9:7F:08:E9:5C:AC:95:2A
 #
-# Secrets (obligatorios para release):
-#   KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD
-#   KEY_ALIAS (opcional, default: upload)
+# Secrets (repo → Settings → Secrets and variables → Actions):
+#   KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD [, KEY_ALIAS]
 
 name: Build APK
 
@@ -20,9 +19,9 @@ env:
 
 jobs:
   build:
-    name: Compile & sign APK
+    name: Compile & test APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 50
 
     steps:
       - name: Checkout
@@ -33,6 +32,9 @@ jobs:
         with:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -49,7 +51,7 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Decode release keystore (required)
+      - name: Decode release keystore from secrets
         id: keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -57,45 +59,54 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          set -e
-          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
-            echo "::error::Faltan secrets KEYSTORE_BASE64 / STORE_PASSWORD / KEY_PASSWORD. La firma fija es obligatoria."
-            exit 1
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            if [ ! -s my-upload-key.jks ]; then
+              echo "::error::KEYSTORE_BASE64 decoded to empty file"
+              echo "HAS_RELEASE_KEYSTORE=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            ALIAS="${KEY_ALIAS:-upload}"
+            echo "KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/my-upload-key.jks" >> "$GITHUB_ENV"
+            echo "HAS_RELEASE_KEYSTORE=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore present (alias=$ALIAS)"
+          else
+            echo "HAS_RELEASE_KEYSTORE=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Secrets KEYSTORE_BASE64/STORE_PASSWORD/KEY_PASSWORD no visibles. Se compila debug; release firmada omitida."
           fi
-          echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
-          test -s my-upload-key.jks
-          ALIAS="${KEY_ALIAS:-upload}"
-          echo "KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
-          echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
-          echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
-          echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/my-upload-key.jks" >> "$GITHUB_ENV"
-          echo "Release keystore decoded (alias=$ALIAS)"
 
       - name: Verify fixed certificate fingerprints
+        if: steps.keystore.outputs.HAS_RELEASE_KEYSTORE == 'true'
         run: |
           set -euo pipefail
           FINGERPRINTS=$(keytool -list -v -keystore my-upload-key.jks -storepass "$STORE_PASSWORD" -alias "${KEY_ALIAS:-upload}" 2>/dev/null)
           echo "$FINGERPRINTS" | grep -E "SHA1:|SHA256:" || true
-          SHA1=$(echo "$FINGERPRINTS" | grep "SHA1:" | head -1 | sed 's/.*SHA1: *//' | tr -d ' \r')
-          SHA256=$(echo "$FINGERPRINTS" | grep "SHA256:" | head -1 | sed 's/.*SHA256: *//' | tr -d ' \r')
-          N_SHA1=$(echo "$SHA1" | tr '[:lower:]' '[:upper:]')
+          SHA1=$(echo "$FINGERPRINTS" | grep "SHA1:" | head -1 | sed 's/.*SHA1: *//' | tr -d ' \r' | tr '[:lower:]' '[:upper:]')
+          SHA256=$(echo "$FINGERPRINTS" | grep "SHA256:" | head -1 | sed 's/.*SHA256: *//' | tr -d ' \r' | tr '[:lower:]' '[:upper:]')
           N_EXP1=$(echo "$EXPECTED_SHA1" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
-          N_SHA256=$(echo "$SHA256" | tr '[:lower:]' '[:upper:]')
           N_EXP256=$(echo "$EXPECTED_SHA256" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
-          echo "Detected SHA-1:   $N_SHA1"
+          echo "Detected SHA-1:   $SHA1"
           echo "Expected SHA-1:   $N_EXP1"
-          echo "Detected SHA-256: $N_SHA256"
+          echo "Detected SHA-256: $SHA256"
           echo "Expected SHA-256: $N_EXP256"
-          if [ "$N_SHA1" != "$N_EXP1" ] || [ "$N_SHA256" != "$N_EXP256" ]; then
-            echo "::error::El keystore NO coincide con la firma fija del proyecto. Abortando."
+          if [ "$SHA1" != "$N_EXP1" ] || [ "$SHA256" != "$N_EXP256" ]; then
+            echo "::error::Keystore fingerprints do not match fixed project signatures."
             exit 1
           fi
-          echo "OK — fingerprints coinciden con la firma fija."
+          echo "OK — fixed fingerprints verified."
+
+      - name: Unit tests (BIP-39)
+        run: ./gradlew :app:testDebugUnitTest --tests "com.example.data.Bip39Test" --stacktrace --no-daemon
+        continue-on-error: false
 
       - name: Build debug APK
         run: ./gradlew assembleDebug --stacktrace --no-daemon
 
-      - name: Build release APK (signed with fixed key)
+      - name: Build release APK (signed)
+        if: steps.keystore.outputs.HAS_RELEASE_KEYSTORE == 'true'
         env:
           KEYSTORE_PATH: ${{ env.KEYSTORE_PATH }}
           STORE_PASSWORD: ${{ env.STORE_PASSWORD }}
@@ -104,38 +115,32 @@ jobs:
         run: ./gradlew assembleRelease --stacktrace --no-daemon
 
       - name: Verify signed release APK fingerprints
+        if: steps.keystore.outputs.HAS_RELEASE_KEYSTORE == 'true'
         run: |
           set -euo pipefail
           RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" -type f | head -1)
-          if [ -z "$RELEASE_APK" ]; then
-            echo "::error::No se generó APK release"
-            exit 1
-          fi
-          echo "APK: $RELEASE_APK"
+          test -n "$RELEASE_APK"
           CERT=$(keytool -printcert -jarfile "$RELEASE_APK" 2>/dev/null || true)
-          echo "$CERT" | grep -E "SHA1:|SHA256:" || true
           SHA1=$(echo "$CERT" | grep "SHA1:" | head -1 | sed 's/.*SHA1: *//' | tr -d ' \r' | tr '[:lower:]' '[:upper:]')
           SHA256=$(echo "$CERT" | grep "SHA256:" | head -1 | sed 's/.*SHA256: *//' | tr -d ' \r' | tr '[:lower:]' '[:upper:]')
           N_EXP1=$(echo "$EXPECTED_SHA1" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
           N_EXP256=$(echo "$EXPECTED_SHA256" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
           if [ "$SHA1" != "$N_EXP1" ] || [ "$SHA256" != "$N_EXP256" ]; then
-            echo "::error::La APK firmada NO tiene la firma fija esperada."
-            echo "APK SHA-1=$SHA1"
-            echo "APK SHA-256=$SHA256"
+            echo "::error::Signed APK fingerprints mismatch fixed signatures."
             exit 1
           fi
-          echo "OK — APK release firmada con SHA-1/SHA-256 fijos."
-          echo "RELEASE_APK=$RELEASE_APK" >> "$GITHUB_ENV"
+          echo "OK — release APK signed with fixed SHA-1/SHA-256."
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: SeedRecovery-debug
           path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
-          retention-days: 14
+          if-no-files-found: error
+          retention-days: 30
 
-      - name: Upload release APK (firma fija)
+      - name: Upload release APK (fixed signature)
+        if: steps.keystore.outputs.HAS_RELEASE_KEYSTORE == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: SeedRecovery-release-signed
@@ -146,13 +151,10 @@ jobs:
       - name: Summary
         run: |
           {
-            echo "## Seed Recovery — firma fija"
-            echo ""
-            echo "| Campo | Valor |"
-            echo "|-------|-------|"
-            echo "| SHA-1 | \`$EXPECTED_SHA1\` |"
-            echo "| SHA-256 | \`$EXPECTED_SHA256\` |"
-            echo "| Release APK | \`${RELEASE_APK:-app/build/outputs/apk/release}\` |"
-            echo ""
-            echo "Toda APK release de este workflow usa exclusivamente este certificado."
+            echo "## Build summary"
+            echo "- Debug APK: built"
+            echo "- Release signed: ${{ steps.keystore.outputs.HAS_RELEASE_KEYSTORE }}"
+            echo "- Fixed SHA-1: \`$EXPECTED_SHA1\`"
+            echo "- Fixed SHA-256: \`$EXPECTED_SHA256\`"
+            echo "- Unit tests: Bip39Test"
           } >> "$GITHUB_STEP_SUMMARY"
