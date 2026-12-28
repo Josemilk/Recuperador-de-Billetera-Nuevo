@@ -1,13 +1,14 @@
 package com.example.data
 
 /**
- * Bitcoin Cash CashAddr encoding (P2PKH / P2SH).
+ * Bitcoin Cash CashAddr encode + full polymod checksum validation.
  * Spec: https://github.com/bitcoincashorg/bitcoincash.org/blob/master/spec/cashaddr.md
- * Does NOT prefix a Bitcoin Base58 address — encodes the 20-byte hash160 properly.
  */
 object CashAddr {
     private const val CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-    private val CHARSET_MAP = CHARSET.withIndex().associate { it.value to it.index }
+    private val CHARSET_MAP = IntArray(128) { -1 }.also { arr ->
+        for (i in CHARSET.indices) arr[CHARSET[i].code] = i
+    }
 
     private fun polymod(values: IntArray): Long {
         var c = 1L
@@ -19,9 +20,7 @@ object CashAddr {
             val c0 = (c ushr 35).toInt()
             c = ((c and 0x07ffffffffL) shl 5) xor v.toLong()
             for (i in 0 until 5) {
-                if ((c0 ushr i) and 1 != 0) {
-                    c = c xor generators[i]
-                }
+                if ((c0 ushr i) and 1 != 0) c = c xor generators[i]
             }
         }
         return c xor 1L
@@ -29,9 +28,7 @@ object CashAddr {
 
     private fun prefixExpand(prefix: String): IntArray {
         val result = IntArray(prefix.length + 1)
-        for (i in prefix.indices) {
-            result[i] = prefix[i].code and 0x1f
-        }
+        for (i in prefix.indices) result[i] = prefix[i].code and 0x1f
         result[prefix.length] = 0
         return result
     }
@@ -51,24 +48,36 @@ object CashAddr {
             }
         }
         if (pad) {
-            if (bits > 0) {
-                ret.add((acc shl (toBits - bits)) and maxv)
-            }
+            if (bits > 0) ret.add((acc shl (toBits - bits)) and maxv)
         } else if (bits >= fromBits || ((acc shl (toBits - bits)) and maxv) != 0) {
             throw IllegalArgumentException("Invalid cashaddr bit conversion")
         }
         return ret.toIntArray()
     }
 
-    /**
-     * Encode P2PKH CashAddr for mainnet.
-     * @param hash160 20-byte RIPEMD160(SHA256(pubkey))
-     */
+    private fun convertBitsToBytes(data: IntArray, fromBits: Int, toBits: Int, pad: Boolean): ByteArray {
+        var acc = 0
+        var bits = 0
+        val maxv = (1 shl toBits) - 1
+        val ret = mutableListOf<Byte>()
+        for (value in data) {
+            acc = (acc shl fromBits) or value
+            bits += fromBits
+            while (bits >= toBits) {
+                bits -= toBits
+                ret.add(((acc ushr bits) and maxv).toByte())
+            }
+        }
+        if (pad && bits > 0) {
+            ret.add(((acc shl (toBits - bits)) and maxv).toByte())
+        }
+        return ret.toByteArray()
+    }
+
     fun encodeP2pkh(hash160: ByteArray, prefix: String = "bitcoincash"): String {
         require(hash160.size == 20) { "hash160 must be 20 bytes" }
-        // version byte 0x00 = P2PKH
         val payload = ByteArray(21)
-        payload[0] = 0x00
+        payload[0] = 0x00 // P2PKH
         System.arraycopy(hash160, 0, payload, 1, 20)
         return encode(prefix, payload)
     }
@@ -79,31 +88,70 @@ object CashAddr {
         val values = IntArray(prefixData.size + data5.size + 8)
         System.arraycopy(prefixData, 0, values, 0, prefixData.size)
         System.arraycopy(data5, 0, values, prefixData.size, data5.size)
-        // checksum zeros
-        val polymod = polymod(values)
+        val poly = polymod(values)
         val checksum = IntArray(8)
         for (i in 0 until 8) {
-            checksum[i] = ((polymod ushr (5 * (7 - i))) and 0x1fL).toInt()
+            checksum[i] = ((poly ushr (5 * (7 - i))) and 0x1fL).toInt()
         }
         val combined = data5 + checksum
-        val sb = StringBuilder(prefix)
-        sb.append(':')
-        for (v in combined) {
-            sb.append(CHARSET[v])
-        }
+        val sb = StringBuilder(prefix.lowercase()).append(':')
+        for (v in combined) sb.append(CHARSET[v])
         return sb.toString()
     }
 
-    /** Basic structural validation of a CashAddr string. */
-    fun isValidFormat(address: String): Boolean {
-        val lower = address.lowercase()
-        if (!lower.startsWith("bitcoincash:") && !lower.startsWith("bchtest:") && !lower.contains(':')) {
-            // may be without prefix
-            if (lower.any { it !in CHARSET && it != ':' }) return false
+    /**
+     * Full validation: charset, polymod checksum, payload length.
+     * Accepts with or without "bitcoincash:" / "bchtest:" prefix.
+     */
+    fun isValid(address: String): Boolean {
+        return try {
+            decode(address) != null
+        } catch (_: Exception) {
+            false
         }
-        val parts = lower.split(':')
-        val body = if (parts.size == 2) parts[1] else lower
-        if (body.length < 14) return false
-        return body.all { it in CHARSET_MAP }
+    }
+
+    /** @deprecated use [isValid] — kept for call sites. */
+    fun isValidFormat(address: String): Boolean = isValid(address)
+
+    /**
+     * Decode CashAddr; returns payload bytes (version + hash) or null if invalid.
+     */
+    fun decode(address: String): ByteArray? {
+        val lower = address.trim().lowercase()
+        val prefix: String
+        val body: String
+        if (':' in lower) {
+            val parts = lower.split(':', limit = 2)
+            prefix = parts[0]
+            body = parts[1]
+        } else {
+            // Assume mainnet prefix when omitted (common in some APIs)
+            prefix = "bitcoincash"
+            body = lower
+        }
+        if (prefix.isEmpty() || body.length < 14) return null
+        val values = IntArray(body.length)
+        for (i in body.indices) {
+            val c = body[i].code
+            if (c >= 128 || CHARSET_MAP[c] < 0) return null
+            values[i] = CHARSET_MAP[c]
+        }
+        val prefixData = prefixExpand(prefix)
+        val checksumInput = IntArray(prefixData.size + values.size)
+        System.arraycopy(prefixData, 0, checksumInput, 0, prefixData.size)
+        System.arraycopy(values, 0, checksumInput, prefixData.size, values.size)
+        if (polymod(checksumInput) != 0L) return null // checksum fail
+        val dataOnly = values.copyOfRange(0, values.size - 8)
+        val payload = convertBitsToBytes(dataOnly, 5, 8, false)
+        // P2PKH/P2SH: version byte + 20-byte hash
+        if (payload.size < 21) return null
+        return payload
+    }
+
+    /** Form suitable for BlockCypher and similar explorers that accept CashAddr. */
+    fun forApi(address: String): String {
+        val lower = address.trim()
+        return if (lower.contains(':')) lower else "bitcoincash:$lower"
     }
 }

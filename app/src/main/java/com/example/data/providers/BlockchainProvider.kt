@@ -89,7 +89,7 @@ object ProviderHttp {
             balanceCache.remove(k, entry)
             return null
         }
-        return entry.second
+        return entry.second.withCacheFlag(true)
     }
 
     fun putCachedBalance(network: String, address: String, result: BalanceResult) {

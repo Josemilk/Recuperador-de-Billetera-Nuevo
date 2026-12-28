@@ -349,26 +349,22 @@ class CryptoRecoveryEngine(private val context: Context) {
                             val provider = ProviderRegistry.get(balanceNet)
                             val result = if (provider != null) {
                                 if (!provider.isValidAddress(address) && balanceNet != "Bitcoin Cash") {
-                                    com.example.data.providers.BalanceResult(
-                                        BalanceStatus.INVALID_ADDRESS,
-                                        address = address,
-                                        network = balanceNet
+                                    com.example.data.providers.BalanceResult.error(
+                                        BalanceStatus.INVALID_ADDRESS, address, balanceNet
                                     )
                                 } else {
                                     provider.queryBalanceCached(address)
                                 }
                             } else {
-                                val bal = queryMultiChainBalance(address, balanceNet)
-                                when {
-                                    bal < 0 -> com.example.data.providers.BalanceResult(BalanceStatus.NETWORK_ERROR, address = address, network = balanceNet)
-                                    bal > 0 -> com.example.data.providers.BalanceResult(BalanceStatus.SUCCESS, bal, address, balanceNet)
-                                    else -> com.example.data.providers.BalanceResult(BalanceStatus.ZERO_BALANCE, 0.0, address, balanceNet)
-                                }
+                                com.example.data.providers.BalanceResult.error(
+                                    BalanceStatus.UNSUPPORTED_NETWORK, address, balanceNet, "No provider"
+                                )
                             }
                             when {
                                 result.hasPositiveBalance -> {
                                     balanceFoundCount++
-                                    val balanceStr = "${result.balance} ($net)"
+                                    val cacheTag = if (result.fromCache) " [caché]" else " [live]"
+                                    val balanceStr = "${result.displayAmount()} ($net)$cacheTag"
                                     onLogUpdate(ActivityLogEntry(timeStr, "BALANCE", "¡FONDOS ENCONTRADOS ($currentIndex/$totalValid)!", "$address -> $balanceStr"))
                                     onWalletFound(
                                         WalletItem(
@@ -377,7 +373,7 @@ class CryptoRecoveryEngine(private val context: Context) {
                                             address = "$net: $address",
                                             balance = balanceStr,
                                             timestamp = timeStr,
-                                            queryStatus = result.status.name,
+                                            queryStatus = result.status.name + if (result.fromCache) "_CACHE" else "_LIVE",
                                             network = balanceNet
                                         )
                                     )
@@ -1027,9 +1023,10 @@ class CryptoRecoveryEngine(private val context: Context) {
                     BalanceStatus.ZERO_BALANCE -> "ZERO_BALANCE"
                     else -> bal.status.name
                 }
+                val origin = if (bal.fromCache) "caché" else "live"
                 val balanceText = when {
-                    bal.hasPositiveBalance -> "${bal.balance} (${provider.networkId})"
-                    bal.status == BalanceStatus.ZERO_BALANCE -> "0 (verificado)"
+                    bal.hasPositiveBalance -> "${bal.displayAmount()} (${provider.networkId}) [$origin]"
+                    bal.status == BalanceStatus.ZERO_BALANCE -> "0 (verificado) [$origin]"
                     else -> "no confirmado: ${bal.status.name}"
                 }
                 results.add(
@@ -1056,8 +1053,8 @@ class CryptoRecoveryEngine(private val context: Context) {
                         phrase = "(dirección directa)",
                         address = "${provider.networkId}: $cleanQuery",
                         balance = when {
-                            bal.hasPositiveBalance -> "${bal.balance}"
-                            bal.status == BalanceStatus.ZERO_BALANCE -> "0 (verificado)"
+                            bal.hasPositiveBalance -> "${bal.displayAmount()} [${if (bal.fromCache) "caché" else "live"}]"
+                            bal.status == BalanceStatus.ZERO_BALANCE -> "0 (verificado) [${if (bal.fromCache) "caché" else "live"}]"
                             else -> "no confirmado: ${bal.status.name}"
                         },
                         timestamp = timeStr,

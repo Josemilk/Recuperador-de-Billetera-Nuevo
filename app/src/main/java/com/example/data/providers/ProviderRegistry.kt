@@ -1,5 +1,8 @@
 package com.example.data.providers
 
+import java.math.BigDecimal
+import java.math.BigInteger
+
 import com.example.data.Base58
 import com.example.data.Bip39WordList
 import com.example.data.CashAddr
@@ -107,11 +110,11 @@ object BitcoinProvider : BlockchainProvider {
 
     override fun queryBalance(address: String): BalanceResult {
         if (!isValidAddress(address)) {
-            return BalanceResult(BalanceStatus.INVALID_ADDRESS, address = address, network = networkId, message = "Invalid BTC address")
+            return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId, "Invalid BTC address")
         }
         val key = "btc:$address"
         if (!ProviderHttp.beginRequest(key)) {
-            return BalanceResult(BalanceStatus.CANCELLED, address = address, network = networkId, message = "Duplicate in-flight")
+            return BalanceResult.error(BalanceStatus.CANCELLED, address, networkId, "Duplicate in-flight")
         }
         return try {
             ProviderHttp.respectRateLimit("Bitcoin", 350)
@@ -121,7 +124,7 @@ object BitcoinProvider : BlockchainProvider {
                     mapOf("User-Agent" to "SeedRecovery/1.0")
                 )
             }
-            mapUtxoBalance(outcome, address, networkId, 1e8)
+            mapUtxoBalance(outcome, address, networkId, 8)
         } finally {
             ProviderHttp.endRequest(key)
         }
@@ -138,7 +141,7 @@ object BitcoinProvider : BlockchainProvider {
                 mapOf("User-Agent" to "SeedRecovery/1.0")
             )
         }
-        return mapBlockCypherActivity(outcome, address, networkId, 1e8)
+        return mapBlockCypherActivity(outcome, address, networkId, 8)
     }
 }
 
@@ -156,20 +159,24 @@ object BitcoinCashProvider : BlockchainProvider {
         }
     }
 
-    override fun isValidAddress(address: String): Boolean = CashAddr.isValidFormat(address)
+    override fun isValidAddress(address: String): Boolean = CashAddr.isValid(address)
 
     override fun queryBalance(address: String): BalanceResult {
         if (!isValidAddress(address) && !address.startsWith("bitcoincash:")) {
-            return BalanceResult(BalanceStatus.INVALID_ADDRESS, address = address, network = networkId)
+            return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId)
         }
+        if (!CashAddr.isValid(address) && !address.startsWith("bitcoincash:", true)) {
+            return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId, "Invalid CashAddr")
+        }
+        val apiAddr = CashAddr.forApi(address)
         ProviderHttp.respectRateLimit("Bitcoin Cash", 400)
         val outcome = ProviderHttp.withRetries {
             ProviderHttp.get(
-                "https://api.blockcypher.com/v1/bch/main/addrs/$address/balance",
+                "https://api.blockcypher.com/v1/bch/main/addrs/$apiAddr/balance",
                 mapOf("User-Agent" to "SeedRecovery/1.0")
             )
         }
-        return mapUtxoBalance(outcome, address, networkId, 1e8)
+        return mapUtxoBalance(outcome, address, networkId, 8)
     }
 
     override fun queryActivity(address: String): ActivityResult {
@@ -180,7 +187,7 @@ object BitcoinCashProvider : BlockchainProvider {
                 mapOf("User-Agent" to "SeedRecovery/1.0")
             )
         }
-        return mapBlockCypherActivity(outcome, address, networkId, 1e8)
+        return mapBlockCypherActivity(outcome, address, networkId, 8)
     }
 }
 
@@ -207,7 +214,7 @@ abstract class EvmProvider(
 
     override fun queryBalance(address: String): BalanceResult {
         if (!isValidAddress(address)) {
-            return BalanceResult(BalanceStatus.INVALID_ADDRESS, address = address, network = networkId)
+            return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId)
         }
         ProviderHttp.respectRateLimit(networkId, 280)
         for (endpoint in endpoints) {
@@ -223,22 +230,24 @@ abstract class EvmProvider(
                     try {
                         val json = JSONObject(outcome.body)
                         if (json.has("error")) {
-                            return BalanceResult(BalanceStatus.RPC_ERROR, address = address, network = networkId, message = json.optJSONObject("error")?.toString()?.take(120) ?: "rpc error")
+                            return BalanceResult.error(
+                                BalanceStatus.RPC_ERROR, address, networkId,
+                                json.optJSONObject("error")?.toString()?.take(120) ?: "rpc error"
+                            )
                         }
-                        val hex = json.optString("result", "")
+                        if (!json.has("result") || json.isNull("result")) {
+                            return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Missing result")
+                        }
+                        val hex = json.getString("result")
                         if (hex.isBlank() || hex == "null") {
-                            return BalanceResult(BalanceStatus.INVALID_RESPONSE, address = address, network = networkId)
+                            return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Empty result")
                         }
                         val wei = hex.removePrefix("0x").toBigIntegerOrNull(16)
-                            ?: return BalanceResult(BalanceStatus.INVALID_RESPONSE, address = address, network = networkId)
-                        val eth = wei.toDouble() / 1e18
-                        return if (eth > 0.0) {
-                            BalanceResult(BalanceStatus.SUCCESS, eth, address, networkId)
-                        } else {
-                            BalanceResult(BalanceStatus.ZERO_BALANCE, 0.0, address, networkId)
-                        }
+                            ?: return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Invalid hex balance")
+                        val status = if (wei > BigInteger.ZERO) BalanceStatus.SUCCESS else BalanceStatus.ZERO_BALANCE
+                        return BalanceResult.fromRaw(status, wei, 18, address, networkId)
                     } catch (e: Exception) {
-                        return BalanceResult(BalanceStatus.INVALID_RESPONSE, address = address, network = networkId, message = e.message ?: "")
+                        return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, e.message ?: "")
                     }
                 }
                 else -> {
@@ -246,14 +255,14 @@ abstract class EvmProvider(
                     if (st != BalanceStatus.SUCCESS) {
                         // try next endpoint unless rate limited hard
                         if (st == BalanceStatus.RATE_LIMITED) {
-                            return BalanceResult(st, address = address, network = networkId, message = "rate limited")
+                            return BalanceResult.error(st, address, networkId, "rate limited")
                         }
                         continue
                     }
                 }
             }
         }
-        return BalanceResult(BalanceStatus.NETWORK_ERROR, address = address, network = networkId, message = "All RPC endpoints failed")
+        return BalanceResult.error(BalanceStatus.NETWORK_ERROR, address, networkId, "All RPC endpoints failed")
     }
 
     override fun queryActivity(address: String): ActivityResult {
@@ -345,7 +354,7 @@ object SolanaProvider : BlockchainProvider {
 
     override fun queryBalance(address: String): BalanceResult {
         if (!isValidAddress(address)) {
-            return BalanceResult(BalanceStatus.INVALID_ADDRESS, address = address, network = networkId)
+            return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId)
         }
         ProviderHttp.respectRateLimit("Solana", 200)
         val payload = """{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["$address"]}"""
@@ -360,20 +369,24 @@ object SolanaProvider : BlockchainProvider {
                     try {
                         val json = JSONObject(o.body)
                         if (json.has("error")) {
-                            return BalanceResult(BalanceStatus.RPC_ERROR, address = address, network = networkId)
+                            return BalanceResult.error(BalanceStatus.RPC_ERROR, address, networkId, "RPC error")
                         }
-                        val lamports = json.optJSONObject("result")?.optLong("value", 0L) ?: return BalanceResult(BalanceStatus.INVALID_RESPONSE, address = address, network = networkId)
-                        val sol = lamports.toDouble() / 1e9
-                        return if (sol > 0) BalanceResult(BalanceStatus.SUCCESS, sol, address, networkId)
-                        else BalanceResult(BalanceStatus.ZERO_BALANCE, 0.0, address, networkId)
+                        val result = json.optJSONObject("result")
+                            ?: return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Missing result")
+                        if (!result.has("value") || result.isNull("value")) {
+                            return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Missing value")
+                        }
+                        val lamports = BigInteger.valueOf(result.getLong("value"))
+                        val status = if (lamports > BigInteger.ZERO) BalanceStatus.SUCCESS else BalanceStatus.ZERO_BALANCE
+                        return BalanceResult.fromRaw(status, lamports, 9, address, networkId)
                     } catch (e: Exception) {
-                        return BalanceResult(BalanceStatus.INVALID_RESPONSE, address = address, network = networkId, message = e.message ?: "")
+                        return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, e.message ?: "")
                     }
                 }
                 else -> continue
             }
         }
-        return BalanceResult(BalanceStatus.NETWORK_ERROR, address = address, network = networkId)
+        return BalanceResult.error(BalanceStatus.NETWORK_ERROR, address, networkId)
     }
 
     override fun queryActivity(address: String): ActivityResult {
@@ -404,7 +417,7 @@ object TronProvider : BlockchainProvider {
 
     override fun queryBalance(address: String): BalanceResult {
         if (!isValidAddress(address)) {
-            return BalanceResult(BalanceStatus.INVALID_ADDRESS, address = address, network = networkId)
+            return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId)
         }
         ProviderHttp.respectRateLimit("TRX", 350)
         val outcome = ProviderHttp.withRetries {
@@ -418,19 +431,26 @@ object TronProvider : BlockchainProvider {
                 try {
                     val json = JSONObject(outcome.body)
                     val data = json.optJSONArray("data")
-                    if (data == null || data.length() == 0) {
-                        // Account not found on-chain → confirmed zero for practical purposes
-                        return BalanceResult(BalanceStatus.ZERO_BALANCE, 0.0, address, networkId, message = "Account not found")
+                    if (data == null) {
+                        return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Missing data array")
                     }
-                    val sun = data.getJSONObject(0).optLong("balance", 0L)
-                    val trx = sun.toDouble() / 1e6
-                    if (trx > 0) BalanceResult(BalanceStatus.SUCCESS, trx, address, networkId)
-                    else BalanceResult(BalanceStatus.ZERO_BALANCE, 0.0, address, networkId)
+                    if (data.length() == 0) {
+                        // TronGrid returns empty data when account never received TRX — treat as verified zero
+                        return BalanceResult.fromRaw(BalanceStatus.ZERO_BALANCE, BigInteger.ZERO, 6, address, networkId, "Account not found (empty data)")
+                    }
+                    val acc = data.getJSONObject(0)
+                    if (!acc.has("balance")) {
+                        // Account object without balance field is incomplete
+                        return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Missing balance field")
+                    }
+                    val sun = BigInteger.valueOf(acc.getLong("balance"))
+                    val status = if (sun > BigInteger.ZERO) BalanceStatus.SUCCESS else BalanceStatus.ZERO_BALANCE
+                    BalanceResult.fromRaw(status, sun, 6, address, networkId)
                 } catch (e: Exception) {
-                    BalanceResult(BalanceStatus.INVALID_RESPONSE, address = address, network = networkId, message = e.message ?: "")
+                    BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, e.message ?: "")
                 }
             }
-            else -> BalanceResult(outcome.toBalanceStatus(), address = address, network = networkId, message = outcome.toString().take(80))
+            else -> BalanceResult.error(outcome.toBalanceStatus(), address, networkId, outcome.toString().take(80))
         }
     }
 
@@ -451,7 +471,7 @@ object UsdtErc20Provider : BlockchainProvider {
 
     override fun queryBalance(address: String): BalanceResult {
         if (!isValidAddress(address)) {
-            return BalanceResult(BalanceStatus.INVALID_ADDRESS, address = address, network = networkId)
+            return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId)
         }
         val holder = address.removePrefix("0x").removePrefix("0X").lowercase()
         val data = "0x70a08231000000000000000000000000$holder"
@@ -468,22 +488,29 @@ object UsdtErc20Provider : BlockchainProvider {
                 is HttpOutcome.Ok -> {
                     try {
                         val json = JSONObject(o.body)
-                        if (json.has("error")) return BalanceResult(BalanceStatus.RPC_ERROR, address = address, network = networkId)
-                        val hex = json.optString("result", "")
-                        if (hex.isBlank() || hex == "0x") return BalanceResult(BalanceStatus.ZERO_BALANCE, 0.0, address, networkId)
-                        val raw = hex.removePrefix("0x").toBigIntegerOrNull(16)
-                            ?: return BalanceResult(BalanceStatus.INVALID_RESPONSE, address = address, network = networkId)
-                        val units = raw.toDouble() / Math.pow(10.0, token.decimals.toDouble())
-                        return if (units > 0) BalanceResult(BalanceStatus.SUCCESS, units, address, networkId)
-                        else BalanceResult(BalanceStatus.ZERO_BALANCE, 0.0, address, networkId)
+                        if (json.has("error")) {
+                            return BalanceResult.error(BalanceStatus.RPC_ERROR, address, networkId, "eth_call error")
+                        }
+                        if (!json.has("result") || json.isNull("result")) {
+                            return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Missing result")
+                        }
+                        val hex = json.getString("result")
+                        if (hex.isBlank() || hex == "null") {
+                            return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Empty result")
+                        }
+                        // "0x" or "0x0..." with all zeros is a valid zero balance from eth_call
+                        val raw = hex.removePrefix("0x").ifEmpty { "0" }.toBigIntegerOrNull(16)
+                            ?: return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Invalid hex")
+                        val status = if (raw > BigInteger.ZERO) BalanceStatus.SUCCESS else BalanceStatus.ZERO_BALANCE
+                        return BalanceResult.fromRaw(status, raw, token.decimals, address, networkId)
                     } catch (e: Exception) {
-                        return BalanceResult(BalanceStatus.INVALID_RESPONSE, address = address, network = networkId, message = e.message ?: "")
+                        return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, e.message ?: "")
                     }
                 }
                 else -> continue
             }
         }
-        return BalanceResult(BalanceStatus.NETWORK_ERROR, address = address, network = networkId)
+        return BalanceResult.error(BalanceStatus.NETWORK_ERROR, address, networkId)
     }
 
     override fun queryActivity(address: String): ActivityResult {
@@ -503,13 +530,13 @@ object UsdtTrc20Provider : BlockchainProvider {
 
     override fun queryBalance(address: String): BalanceResult {
         if (!isValidAddress(address)) {
-            return BalanceResult(BalanceStatus.INVALID_ADDRESS, address = address, network = networkId)
+            return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId)
         }
         val param = try {
             val decoded = Base58.decode(address)
             decoded.copyOfRange(1, 21).joinToString("") { "%02x".format(it) }.padStart(64, '0')
         } catch (_: Exception) {
-            return BalanceResult(BalanceStatus.INVALID_ADDRESS, address = address, network = networkId)
+            return BalanceResult.error(BalanceStatus.INVALID_ADDRESS, address, networkId)
         }
         val body = JSONObject()
             .put("owner_address", address)
@@ -526,21 +553,30 @@ object UsdtTrc20Provider : BlockchainProvider {
             is HttpOutcome.Ok -> {
                 try {
                     val json = JSONObject(outcome.body)
+                    if (json.has("result") && json.optJSONObject("result")?.optBoolean("result") == false) {
+                        val msg = json.optJSONObject("result")?.optString("message") ?: "contract call failed"
+                        return BalanceResult.error(BalanceStatus.RPC_ERROR, address, networkId, msg.take(120))
+                    }
                     val arr = json.optJSONArray("constant_result")
-                    if (arr == null || arr.length() == 0) {
-                        return BalanceResult(BalanceStatus.INVALID_RESPONSE, address = address, network = networkId)
+                    if (arr == null) {
+                        return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Missing constant_result")
+                    }
+                    if (arr.length() == 0) {
+                        return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Empty constant_result")
                     }
                     val hex = arr.getString(0)
+                    if (hex.isBlank()) {
+                        return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Blank constant_result")
+                    }
                     val raw = hex.toBigIntegerOrNull(16)
-                        ?: return BalanceResult(BalanceStatus.INVALID_RESPONSE, address = address, network = networkId)
-                    val units = raw.toDouble() / Math.pow(10.0, token.decimals.toDouble())
-                    if (units > 0) BalanceResult(BalanceStatus.SUCCESS, units, address, networkId)
-                    else BalanceResult(BalanceStatus.ZERO_BALANCE, 0.0, address, networkId)
+                        ?: return BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, "Invalid hex in constant_result")
+                    val status = if (raw > BigInteger.ZERO) BalanceStatus.SUCCESS else BalanceStatus.ZERO_BALANCE
+                    BalanceResult.fromRaw(status, raw, token.decimals, address, networkId)
                 } catch (e: Exception) {
-                    BalanceResult(BalanceStatus.INVALID_RESPONSE, address = address, network = networkId, message = e.message ?: "")
+                    BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, networkId, e.message ?: "")
                 }
             }
-            else -> BalanceResult(outcome.toBalanceStatus(), address = address, network = networkId)
+            else -> BalanceResult.error(outcome.toBalanceStatus(), address, networkId, outcome.toString().take(80))
         }
     }
 
@@ -550,40 +586,52 @@ object UsdtTrc20Provider : BlockchainProvider {
     }
 }
 
-private fun mapUtxoBalance(outcome: HttpOutcome, address: String, network: String, divisor: Double): BalanceResult {
+private fun mapUtxoBalance(outcome: HttpOutcome, address: String, network: String, decimals: Int): BalanceResult {
     return when (outcome) {
         is HttpOutcome.Ok -> {
             try {
                 val json = JSONObject(outcome.body)
-                val sat = json.optLong("final_balance", 0L)
-                val bal = sat.toDouble() / divisor
-                if (bal > 0) BalanceResult(BalanceStatus.SUCCESS, bal, address, network)
-                else BalanceResult(BalanceStatus.ZERO_BALANCE, 0.0, address, network)
+                // Missing field => INVALID_RESPONSE, never silent zero
+                if (!json.has("final_balance") || json.isNull("final_balance")) {
+                    return BalanceResult.error(
+                        BalanceStatus.INVALID_RESPONSE, address, network,
+                        message = "Missing final_balance in provider response"
+                    )
+                }
+                val sat = json.getLong("final_balance")
+                val raw = BigInteger.valueOf(sat)
+                val status = if (raw > BigInteger.ZERO) BalanceStatus.SUCCESS else BalanceStatus.ZERO_BALANCE
+                BalanceResult.fromRaw(status, raw, decimals, address, network)
             } catch (e: Exception) {
-                BalanceResult(BalanceStatus.INVALID_RESPONSE, address = address, network = network, message = e.message ?: "")
+                BalanceResult.error(BalanceStatus.INVALID_RESPONSE, address, network, e.message ?: "")
             }
         }
-        else -> BalanceResult(outcome.toBalanceStatus(), address = address, network = network, message = outcome.toString().take(80), httpCode = (outcome as? HttpOutcome.HttpError)?.code)
+        else -> BalanceResult.error(
+            outcome.toBalanceStatus(), address, network,
+            outcome.toString().take(80),
+            httpCode = (outcome as? HttpOutcome.HttpError)?.code
+        )
     }
 }
 
-private fun mapBlockCypherActivity(outcome: HttpOutcome, address: String, network: String, divisor: Double): ActivityResult {
+private fun mapBlockCypherActivity(outcome: HttpOutcome, address: String, network: String, decimals: Int): ActivityResult {
     return when (outcome) {
         is HttpOutcome.Ok -> {
             try {
                 val json = JSONObject(outcome.body)
-                val nTx = if (json.has("n_tx")) json.optInt("n_tx") else null
-                val totalRec = if (json.has("total_received")) json.optLong("total_received").toDouble() / divisor else null
-                val bal = if (json.has("final_balance")) json.optLong("final_balance").toDouble() / divisor else null
-                // BlockCypher may include tx refs with confirmed times — only use if present
-                var lastUnix: Long? = null
-                val txs = json.optJSONArray("txrefs")
-                if (txs != null && txs.length() > 0) {
-                    val conf = txs.getJSONObject(0).optString("confirmed", "")
-                    if (conf.isNotBlank()) {
-                        // ISO-8601 → leave as message only if parse fails
-                        lastUnix = null // keep unknown unless we parse reliably
-                    }
+                val nTx = if (json.has("n_tx") && !json.isNull("n_tx")) json.getInt("n_tx") else null
+                val totalRec = if (json.has("total_received") && !json.isNull("total_received")) {
+                    BigDecimal(json.getLong("total_received")).movePointLeft(decimals)
+                } else null
+                val bal = if (json.has("final_balance") && !json.isNull("final_balance")) {
+                    BigDecimal(json.getLong("final_balance")).movePointLeft(decimals)
+                } else null
+                // Require at least one verified field
+                if (nTx == null && bal == null && totalRec == null) {
+                    return ActivityResult(
+                        BalanceStatus.INVALID_RESPONSE, address, network,
+                        message = "Incomplete BlockCypher payload"
+                    )
                 }
                 ActivityResult(
                     status = BalanceStatus.SUCCESS,
@@ -593,8 +641,11 @@ private fun mapBlockCypherActivity(outcome: HttpOutcome, address: String, networ
                     totalReceived = totalRec,
                     balance = bal,
                     firstSeenUnix = null,
-                    lastSeenUnix = lastUnix,
-                    message = if (nTx == 0) "Sin transacciones (verificado)" else "Datos de BlockCypher"
+                    lastSeenUnix = null,
+                    message = when {
+                        nTx == 0 -> "Sin transacciones (verificado)"
+                        else -> "Datos de BlockCypher"
+                    }
                 )
             } catch (e: Exception) {
                 ActivityResult(BalanceStatus.INVALID_RESPONSE, address, network, message = e.message ?: "")
