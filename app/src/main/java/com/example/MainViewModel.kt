@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ActivityLogEntry
 import com.example.data.Bip39WordList
 import com.example.data.CryptoRecoveryEngine
+import com.example.data.remote.BlockchainApiClient
+import com.example.data.remote.WalletScannerRepository
 import com.example.data.NetworkActivityItem
 import com.example.data.PhraseDatabase
 import com.example.data.WalletItem
@@ -370,6 +372,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearDuplicates() {
         _duplicatePhrases.update { emptyList() }
     }
+
+    /** True when BlockchainApiClient is backing off after HTTP 429 for this symbol. */
+    fun isChainInBackoff(symbol: String, windowMs: Long = 15_000L): Boolean =
+        BlockchainApiClient.isInBackoff(symbol, windowMs)
+
+    fun lastChainRateLimitAt(symbol: String? = null): Long =
+        BlockchainApiClient.lastRateLimitAtMs(symbol)
+
+    /**
+     * Evaluate a single phrase via WalletScannerRepository (ApiClient endpoints).
+     * Useful for manual / search paths.
+     */
+    fun evaluatePhraseWithApiClient(phrase: String, passphrase: String = "") =
+        WalletScannerRepository.evaluateCandidatePhrase(phrase, passphrase)
+
 }
 
 

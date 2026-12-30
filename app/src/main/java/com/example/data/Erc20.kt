@@ -20,10 +20,7 @@ data class Erc20Token(
             decimals = 6,
             chainId = 1L,
             rpcEndpoints = listOf(
-                "https://ethereum.publicnode.com",
-                "https://1rpc.io/eth",
-                "https://rpc.ankr.com/eth",
-                "https://cloudflare-eth.com",
+                "https://ethereum-rpc.publicnode.com",
                 "https://eth.llamarpc.com"
             )
         )

@@ -34,7 +34,7 @@ object ProviderRegistry {
 }
 
 /** Shared BIP-32 master from mnemonic for bitcoinj-based chains. */
-internal object KeyDerivation {
+object KeyDerivation {
     fun masterKey(mnemonic: String, passphrase: String): org.bitcoinj.crypto.DeterministicKey {
         val words = Bip39WordList.normalizeMnemonic(mnemonic).split(" ")
         val seed = org.bitcoinj.wallet.DeterministicSeed(words, null, passphrase, 0L)

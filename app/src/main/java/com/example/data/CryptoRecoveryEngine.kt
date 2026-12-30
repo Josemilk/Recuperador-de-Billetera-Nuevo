@@ -6,6 +6,8 @@ import com.example.data.providers.ProviderRegistry
 import com.example.data.providers.ProviderHttp
 import com.example.data.providers.deriveAddressCached
 import com.example.data.providers.queryBalanceCached
+import com.example.data.remote.BlockchainApiClient
+import com.example.data.remote.WalletScannerRepository
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -293,7 +295,7 @@ class CryptoRecoveryEngine(private val context: Context) {
         if (isQuerying) return
         isQuerying = true
 
-        val networks = listOf("Bitcoin", "Ethereum", "Bitcoin Cash", "Ethereum Classic", "Solana", "Arbitrum", "TRX", "USDT ERC-20", "USDT TRC-20")
+        val networks = listOf("Bitcoin", "Litecoin", "Dogecoin", "Ethereum", "Bitcoin Cash", "Ethereum Classic", "Solana", "Arbitrum", "TRX", "USDT ERC-20", "USDT TRC-20")
         val totalValid = validPhrases.size
         // Resume from last position instead of restarting from 0
         var currentIndex = lastQueryIndex.coerceIn(0, totalValid)
@@ -346,19 +348,35 @@ class CryptoRecoveryEngine(private val context: Context) {
                                 net.startsWith("Bitcoin/") || net == "Bitcoin" -> "Bitcoin"
                                 else -> net
                             }
-                            val provider = ProviderRegistry.get(balanceNet)
-                            val result = if (provider != null) {
-                                if (!provider.isValidAddress(address) && balanceNet != "Bitcoin Cash") {
-                                    com.example.data.providers.BalanceResult.error(
-                                        BalanceStatus.INVALID_ADDRESS, address, balanceNet
-                                    )
-                                } else {
-                                    provider.queryBalanceCached(address)
-                                }
+                            val apiSymbol = when {
+                                balanceNet == "Bitcoin" || net.startsWith("Bitcoin/") -> "BTC"
+                                balanceNet == "Litecoin" -> "LTC"
+                                balanceNet == "Dogecoin" -> "DOGE"
+                                balanceNet == "Bitcoin Cash" -> "BCH"
+                                balanceNet == "Ethereum" -> "ETH"
+                                balanceNet == "TRX" -> "TRX"
+                                balanceNet == "USDT ERC-20" -> "USDT"
+                                balanceNet == "USDT TRC-20" -> "USDT_TRC20"
+                                else -> null
+                            }
+                            val result = if (apiSymbol != null) {
+                                // Primary path: documented BlockchainApiClient endpoints
+                                BlockchainApiClient.getBalance(apiSymbol, address)
                             } else {
-                                com.example.data.providers.BalanceResult.error(
-                                    BalanceStatus.UNSUPPORTED_NETWORK, address, balanceNet, "No provider"
-                                )
+                                val provider = ProviderRegistry.get(balanceNet)
+                                if (provider != null) {
+                                    if (!provider.isValidAddress(address)) {
+                                        com.example.data.providers.BalanceResult.error(
+                                            BalanceStatus.INVALID_ADDRESS, address, balanceNet
+                                        )
+                                    } else {
+                                        provider.queryBalanceCached(address)
+                                    }
+                                } else {
+                                    com.example.data.providers.BalanceResult.error(
+                                        BalanceStatus.UNSUPPORTED_NETWORK, address, balanceNet, "No provider"
+                                    )
+                                }
                             }
                             when {
                                 result.hasPositiveBalance -> {
