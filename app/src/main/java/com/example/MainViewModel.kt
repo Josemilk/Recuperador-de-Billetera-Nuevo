@@ -90,6 +90,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Network state
     private val _networkActivity = MutableStateFlow<NetworkActivityItem?>(null)
     val networkActivity: StateFlow<NetworkActivityItem?> = _networkActivity.asStateFlow()
+    private val _networkActivityList = MutableStateFlow<List<NetworkActivityItem>>(emptyList())
+    val networkActivityList: StateFlow<List<NetworkActivityItem>> = _networkActivityList.asStateFlow()
+
+    // Search catalog: valid phrases + derived addresses
+    private val _phraseAddressCatalog = MutableStateFlow<List<CryptoRecoveryEngine.PhraseAddressEntry>>(emptyList())
+    val phraseAddressCatalog: StateFlow<List<CryptoRecoveryEngine.PhraseAddressEntry>> = _phraseAddressCatalog.asStateFlow()
+    private val _searchHighlightAddress = MutableStateFlow<String?>(null)
+    val searchHighlightAddress: StateFlow<String?> = _searchHighlightAddress.asStateFlow()
+    private val _searchHighlightPhrase = MutableStateFlow<String?>(null)
+    val searchHighlightPhrase: StateFlow<String?> = _searchHighlightPhrase.asStateFlow()
 
     init {
         loadDefaultWordPack(application)
@@ -221,6 +231,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_isQuerying.value) {
             engine.pauseQuery()
             _isQuerying.update { false }
+            val cp = engine.getQueryCheckpoint()
+            _queryProgress.update { "Pausa en $cp (reanudar continúa aquí)" }
             if (!_isGenerating.value) stopForegroundWork()
         } else {
             engine.startBlockchainQuery(_validPhrases.value, _passphrase.value)
@@ -254,20 +266,89 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun search(query: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val res = engine.searchMatch(query, _validPhrases.value)
+            val q = query.trim()
+            // Ensure catalog is warm for local address match + UI card
+            if (_phraseAddressCatalog.value.isEmpty() && _validPhrases.value.isNotEmpty()) {
+                refreshPhraseAddressCatalog()
+            }
+            val res = engine.searchMatch(q, _validPhrases.value, _passphrase.value)
             _searchResults.update { res }
+            // Highlight first address/phrase hit in catalog card
+            val ql = q.lowercase()
+            var hitPhrase: String? = null
+            var hitAddr: String? = null
+            for (entry in _phraseAddressCatalog.value) {
+                if (entry.phrase.lowercase() == ql || entry.phrase.lowercase().contains(ql)) {
+                    hitPhrase = entry.phrase
+                    break
+                }
+                for ((_, addr) in entry.addresses) {
+                    if (addr.equals(q, ignoreCase = true) || addr.lowercase().contains(ql)) {
+                        hitPhrase = entry.phrase
+                        hitAddr = addr
+                        break
+                    }
+                }
+                if (hitPhrase != null) break
+            }
+            _searchHighlightPhrase.value = hitPhrase
+            _searchHighlightAddress.value = hitAddr
         }
+    }
+
+    fun refreshPhraseAddressCatalog() {
+        val phrases = _validPhrases.value
+        // Cap derivation work per refresh to keep UI responsive; full export uses engine streaming
+        val limited = if (phrases.size > 2_000) phrases.takeLast(2_000) else phrases
+        val catalog = engine.buildPhraseAddressCatalog(limited, _passphrase.value)
+        _phraseAddressCatalog.value = catalog
     }
 
     fun queryNetwork(query: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val res = engine.queryNetworkActivity(query)
-            _networkActivity.update { res }
+            val list = engine.queryNetworkActivityAll(query)
+            _networkActivityList.update { list }
+            _networkActivity.update { list.firstOrNull() }
         }
     }
 
     fun clearNetworkResults() {
         _networkActivity.update { null }
+        _networkActivityList.update { emptyList() }
+    }
+
+    fun exportPhraseAddressCatalogToTxt(): String? {
+        return try {
+            kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                val ctx = getApplication<Application>()
+                val dir = ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS)
+                    ?: ctx.filesDir
+                if (!dir.exists()) dir.mkdirs()
+                val file = java.io.File(dir, "frases_direcciones_${System.currentTimeMillis()}.txt")
+                // Stream write to avoid huge String in memory
+                file.bufferedWriter().use { w ->
+                    val phrases = _validPhrases.value
+                    // Write in chunks of catalog builds (200 phrases) for memory
+                    var i = 0
+                    while (i < phrases.size) {
+                        val chunk = phrases.subList(i, minOf(i + 200, phrases.size))
+                        val cat = engine.buildPhraseAddressCatalog(chunk, _passphrase.value)
+                        for (entry in cat) {
+                            w.appendLine("PHRASE: ${entry.phrase}")
+                            for ((net, addr) in entry.addresses) {
+                                w.appendLine("  $net: $addr")
+                            }
+                            w.appendLine()
+                        }
+                        i += 200
+                    }
+                }
+                file.absolutePath
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
     }
 
     /**
@@ -291,17 +372,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ?: ctx.filesDir
                 if (!dir.exists()) dir.mkdirs()
                 val file = java.io.File(dir, "frases_validas_${System.currentTimeMillis()}.txt")
-                val all = linkedSetOf<String>()
-                all.addAll(_validPhrases.value)
-                try {
-                    all.addAll(engine.loadPersistedValidPhrases())
-                } catch (_: Exception) { }
-                if (all.isEmpty()) {
+                val mem = _validPhrases.value
+                val persisted = try { engine.loadPersistedValidPhrases() } catch (_: Exception) { emptyList() }
+                if (mem.isEmpty() && persisted.isEmpty()) {
                     _lastExportPath.value = null
                     return@runBlocking null
                 }
-                file.writeText(all.joinToString("\n"))
+                file.bufferedWriter().use { w ->
+                    val seen = HashSet<String>()
+                    for (phrase in mem) {
+                        if (seen.add(phrase)) w.appendLine(phrase)
+                    }
+                    for (phrase in persisted) {
+                        if (seen.add(phrase)) w.appendLine(phrase)
+                    }
+                }
                 _lastExportPath.value = file.absolutePath
+                file.absolutePath
                 file.absolutePath
             }
         } catch (e: Exception) {
@@ -313,10 +400,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importValidPhrases(phrases: List<String>) {
         viewModelScope.launch(Dispatchers.IO) {
-            val cleaned = phrases
-                .map { it.trim().lowercase().replace(Regex("\\s+"), " ") }
-                .filter { it.isNotBlank() && Bip39WordList.isValidMnemonic(it) }
-                .distinct()
+                        val allowedLens = setOf(12, 15, 18, 21, 24)
+            val cleanedList = ArrayList<String>()
+            val seenImport = HashSet<String>()
+            for (raw in phrases) {
+                val line = raw.trim().lowercase().replace(Regex("\s+"), " ")
+                if (line.isBlank()) continue
+                val words = line.split(" ")
+                if (words.size !in allowedLens) continue
+                if (words.any { Bip39WordList.indexOfWord(it) < 0 }) continue
+                if (!Bip39WordList.isValidMnemonic(words)) continue
+                if (seenImport.add(line)) cleanedList.add(line)
+            }
+            val cleaned = cleanedList
 
             val existing = _validPhrases.value.map { it.trim().lowercase() }.toSet()
             val newOnes = cleaned.filter { it !in existing }
@@ -337,6 +433,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
+
+            refreshPhraseAddressCatalog()
 
             // Track duplicates for UI (shown under original, marked, deletable)
             if (duplicates.isNotEmpty()) {

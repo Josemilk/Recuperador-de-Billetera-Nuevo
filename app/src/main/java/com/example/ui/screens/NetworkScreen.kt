@@ -18,7 +18,7 @@ import com.example.MainViewModel
 @Composable
 fun NetworkScreen(viewModel: MainViewModel) {
     var queryText by remember { mutableStateOf("") }
-    val networkActivity by viewModel.networkActivity.collectAsState()
+    val networkActivityList by viewModel.networkActivityList.collectAsState()
     val scrollState = rememberScrollState()
 
     Column(
@@ -28,51 +28,56 @@ fun NetworkScreen(viewModel: MainViewModel) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Ecosistema de Red",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary
-            )
-            IconButton(
-                onClick = { viewModel.clearNetworkResults() },
-                modifier = Modifier.minimumInteractiveComponentSize().size(48.dp)
-            ) {
-                Icon(Icons.Default.Clear, contentDescription = "Vaciar resultados", tint = MaterialTheme.colorScheme.error)
-            }
-        }
+        Text(
+            text = "Historial de red",
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Text(
+            text = "Consulta una dirección o una frase BIP-39. Se revisan todas las cadenas soportadas.",
+            style = MaterialTheme.typography.bodySmall
+        )
 
         OutlinedTextField(
             value = queryText,
             onValueChange = { queryText = it },
-            label = { Text("Ingrese dirección o frase para consultar historial") },
+            label = { Text("Dirección o frase") },
             modifier = Modifier.fillMaxWidth(),
-            singleLine = true
+            singleLine = false,
+            minLines = 1,
+            maxLines = 4
         )
 
-        Button(
-            onClick = { viewModel.queryNetwork(queryText) },
-            modifier = Modifier.fillMaxWidth().height(48.dp)
-        ) {
-            Icon(Icons.Default.NetworkCheck, contentDescription = null)
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Consultar Actividad en Blockchain")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = { viewModel.queryNetwork(queryText) },
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Icon(Icons.Default.NetworkCheck, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("Consultar")
+            }
+            OutlinedButton(
+                onClick = {
+                    viewModel.clearNetworkResults()
+                    queryText = ""
+                },
+                modifier = Modifier.height(48.dp)
+            ) {
+                Icon(Icons.Default.Clear, contentDescription = null)
+            }
         }
 
         Divider()
 
         Text(
-            text = "Historial de Actividad",
+            text = "Resultados por red (${networkActivityList.size})",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold
         )
 
-        if (networkActivity == null) {
+        if (networkActivityList.isEmpty()) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
@@ -81,28 +86,35 @@ fun NetworkScreen(viewModel: MainViewModel) {
                     modifier = Modifier.fillMaxWidth().padding(24.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("Ingrese una dirección o frase para consultar su historial de red.")
+                    Text("Sin datos. Consulta una dirección o frase.")
                 }
             }
         } else {
-            val item = networkActivity!!
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            networkActivityList.forEach { item ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = when (item.queryStatus) {
+                            "SUCCESS" -> MaterialTheme.colorScheme.primaryContainer
+                            "ZERO_BALANCE" -> MaterialTheme.colorScheme.secondaryContainer
+                            else -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
+                        }
+                    )
                 ) {
-                    Text("Dirección:", style = MaterialTheme.typography.labelMedium)
-                    Text(item.address, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text("Estado: ${item.status}", fontWeight = FontWeight.Bold)
-                    Text("Fecha de Creación: ${item.createdAt}")
-                    Text("Inactividad: ${item.inactivityDuration}")
-                    Text("Total de Transacciones: ${item.txCount?.toString() ?: "desconocido"}")
-                    Text("Total Recibido: ${item.totalReceived}")
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(item.network, fontWeight = FontWeight.Bold)
+                        Text(item.address, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                        Text("Estado: ${item.status}")
+                        Text("Consulta: ${item.queryStatus}")
+                        if (item.balance.isNotBlank()) Text("Saldo: ${item.balance}")
+                        Text("Tx: ${item.txCount?.toString() ?: "desconocido"}")
+                        Text("Recibido: ${item.totalReceived}")
+                        Text("Creación: ${item.createdAt}")
+                        Text("Inactividad: ${item.inactivityDuration}")
+                    }
                 }
             }
         }
