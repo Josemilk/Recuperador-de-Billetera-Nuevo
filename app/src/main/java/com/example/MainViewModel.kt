@@ -404,7 +404,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val cleanedList = ArrayList<String>()
             val seenImport = HashSet<String>()
             for (raw in phrases) {
-                val line = raw.trim().lowercase().replace(Regex("\s+"), " ")
+                val line = raw.trim().lowercase().replace(Regex("\\s+"), " ")
                 if (line.isBlank()) continue
                 val words = line.split(" ")
                 if (words.size !in allowedLens) continue
