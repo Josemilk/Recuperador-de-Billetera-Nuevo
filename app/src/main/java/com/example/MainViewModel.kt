@@ -12,6 +12,7 @@ import com.example.data.remote.WalletScannerRepository
 import com.example.data.NetworkActivityItem
 import com.example.data.PhraseDatabase
 import com.example.data.WalletItem
+import com.example.data.providers.ProviderRegistry
 
 
 import kotlinx.coroutines.Dispatchers
@@ -401,8 +402,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val result = try {
                             if (sym != null) BlockchainApiClient.getBalance(sym, addr)
                             else {
-                                val p = ProviderRegistry.get(net.substringBefore("/"))
-                                p?.queryBalance(addr)
+                                val chainProvider = ProviderRegistry.get(net.substringBefore("/"))
+                                    ?: ProviderRegistry.get(net)
+                                chainProvider?.queryBalance(addr)
                             }
                         } catch (_: Exception) { null }
 
