@@ -456,8 +456,8 @@ fun ScannerScreen(viewModel: MainViewModel) {
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     items(
-                        items = activityLogs.take(150),
-                        key = { it.timestamp + it.type + it.message.take(24) + it.details.take(16) }
+                        items = activityLogs.take(200),
+                        key = { it.id }
                     ) { log ->
                         Card(
                             modifier = Modifier.fillMaxWidth(),

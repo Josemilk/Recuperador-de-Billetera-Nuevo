@@ -28,9 +28,10 @@ import kotlin.random.Random
 
 data class ActivityLogEntry(
     val timestamp: String,
-    val type: String, // "GEN", "VALID", "INVALID", "BALANCE", "QUERY"
+    val type: String, // "GEN", "VALID", "INVALID", "BALANCE", "QUERY", "ERROR"
     val message: String,
-    val details: String = ""
+    val details: String = "",
+    val id: Long = System.nanoTime()
 )
 
 data class WalletItem(
@@ -58,7 +59,7 @@ data class NetworkActivityItem(
 class CryptoRecoveryEngine(private val context: Context) {
     // Reuse ProviderHttp connection pool — no second pool of sockets
     private val client get() = com.example.data.providers.ProviderHttp.client
-    private val dateFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val dateFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
     private val db = PhraseDatabase.getInstance(context)
     private val dao = db.phraseDao()
     private val prefs = context.getSharedPreferences("recovery_checkpoint", Context.MODE_PRIVATE)
@@ -358,7 +359,14 @@ class CryptoRecoveryEngine(private val context: Context) {
                 onStatsUpdate()
 
                 val timeStr = dateFormat.format(Date())
-                
+                onLogUpdate(
+                    ActivityLogEntry(
+                        timeStr, "QUERY",
+                        "Consultando frase $currentIndex / $totalValid",
+                        phrase.take(72) + if (phrase.length > 72) "…" else ""
+                    )
+                )
+
                 // ---- Primary BIP-39 / BIP-44 addresses only (priority) ----
                 // Alternative BTC paths (BIP84/BIP49) only if primary BTC query fails transiently.
                 val primaryTargets = mutableListOf<Pair<String, String>>() // netLabel to address
@@ -391,6 +399,25 @@ class CryptoRecoveryEngine(private val context: Context) {
                             onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Derivación fallida $net", e.message ?: ""))
                         }
                     }
+                }
+
+                // Live log: list derived addresses about to be scanned
+                if (primaryTargets.isEmpty()) {
+                    onLogUpdate(
+                        ActivityLogEntry(
+                            dateFormat.format(Date()), "QUERY",
+                            "Sin direcciones derivadas [$currentIndex/$totalValid]",
+                            phrase.take(48)
+                        )
+                    )
+                } else {
+                    onLogUpdate(
+                        ActivityLogEntry(
+                            dateFormat.format(Date()), "QUERY",
+                            "Escaneando ${primaryTargets.size} direcciones [$currentIndex/$totalValid]",
+                            primaryTargets.joinToString(" | ") { (n, a) -> "$n:${a.take(16)}…" }.take(220)
+                        )
+                    )
                 }
 
                 // Query primary targets (limited parallelism)
@@ -434,6 +461,8 @@ class CryptoRecoveryEngine(private val context: Context) {
                                     )
                                 }
                             }
+                            // Always log every address scan so the live feed shows work in progress
+                            val ts = dateFormat.format(Date())
                             when {
                                 result.hasPositiveBalance -> {
                                     balanceFoundCount++
@@ -441,9 +470,9 @@ class CryptoRecoveryEngine(private val context: Context) {
                                     val balanceStr = "${result.displayAmount()} ($net)$cacheTag"
                                     onLogUpdate(
                                         ActivityLogEntry(
-                                            timeStr, "BALANCE",
-                                            "¡FONDOS ENCONTRADOS ($currentIndex/$totalValid)!",
-                                            "$address -> $balanceStr"
+                                            ts, "BALANCE",
+                                            "¡FONDOS $net [$currentIndex/$totalValid]!",
+                                            "$address → $balanceStr"
                                         )
                                     )
                                     onWalletFound(
@@ -452,7 +481,7 @@ class CryptoRecoveryEngine(private val context: Context) {
                                             phrase = phrase,
                                             address = "$net: $address",
                                             balance = balanceStr,
-                                            timestamp = timeStr,
+                                            timestamp = ts,
                                             queryStatus = result.status.name + if (result.fromCache) "_CACHE" else "_LIVE",
                                             network = balanceNet
                                         )
@@ -460,30 +489,23 @@ class CryptoRecoveryEngine(private val context: Context) {
                                     sendPushNotification("¡Fondos Encontrados ($net)!", "Saldo: $balanceStr")
                                 }
                                 result.status == BalanceStatus.ZERO_BALANCE -> {
-                                    // Log first chains of each phrase + periodic samples
-                                    if (currentIndex <= 8 || currentIndex % 10 == 0) {
-                                        onLogUpdate(
-                                            ActivityLogEntry(
-                                                timeStr, "QUERY",
-                                                "Saldo 0 · $net [$currentIndex/$totalValid]",
-                                                address.take(42)
-                                            )
+                                    onLogUpdate(
+                                        ActivityLogEntry(
+                                            ts, "QUERY",
+                                            "Saldo 0 · $net [$currentIndex/$totalValid]",
+                                            address
                                         )
-                                    }
+                                    )
                                 }
                                 else -> {
                                     if (balanceNet == "Bitcoin") btcPrimaryFailed.set(true)
-                                    val sample = currentIndex <= 5 || currentIndex % 40 == 0 ||
-                                        result.status == BalanceStatus.INVALID_ADDRESS
-                                    if (sample) {
-                                        onLogUpdate(
-                                            ActivityLogEntry(
-                                                timeStr, "ERROR",
-                                                "${result.status} $net [$currentIndex/$totalValid]",
-                                                "${result.message.ifBlank { result.status.name }} @ $address".take(160)
-                                            )
+                                    onLogUpdate(
+                                        ActivityLogEntry(
+                                            ts, "ERROR",
+                                            "${result.status} · $net [$currentIndex/$totalValid]",
+                                            "${result.message.ifBlank { result.status.name }} @ $address".take(180)
                                         )
-                                    }
+                                    )
                                 }
                             }
                         } finally {

@@ -137,7 +137,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         engine.onLogUpdate = { log ->
             // Always hop to Main so Compose StateFlow collectors recompose reliably
             viewModelScope.launch(Dispatchers.Main.immediate) {
-                _activityLogs.update { listOf(log) + it.take(299) }
+                _activityLogs.update { listOf(log) + it.take(499) }
                 if (log.type == "VALID" && log.details.isNotBlank()) {
                     _validPhrases.update { (it + log.details).distinct() }
                 }
