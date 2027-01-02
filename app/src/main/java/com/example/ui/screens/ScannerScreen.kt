@@ -5,6 +5,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -419,80 +422,78 @@ fun ScannerScreen(viewModel: MainViewModel) {
         Divider()
 
         Text(
-            text = "Registro de la Actividad en Vivo (más recientes arriba)",
+            text = "Registro de la Actividad en Vivo",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold
         )
+        Text(
+            text = "Se actualiza en tiempo real (generación y consultas). Desliza dentro del recuadro.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
 
-        if (activityLogs.isEmpty()) {
-            Text("Sin actividad registrada aún.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                activityLogs.take(150).forEach { log ->
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(
-                            containerColor = when (log.type) {
-                                "BALANCE" -> MaterialTheme.colorScheme.primaryContainer
-                                "VALID" -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
-                                else -> MaterialTheme.colorScheme.surface
-                            }
-                        )
-                    ) {
-                        Column(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(log.timestamp, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                                Text(log.type, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                            }
-                            Text(log.message, style = MaterialTheme.typography.bodyMedium)
-                            if (log.details.isNotEmpty()) {
-                                Text(
-                                    log.details,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(280.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+            )
+        ) {
+            if (activityLogs.isEmpty()) {
+                Box(Modifier.fillMaxSize().padding(12.dp), contentAlignment = Alignment.Center) {
+                    Text(
+                        if (isGenerating || isQuerying)
+                            "Trabajando… esperando primer evento del motor"
+                        else
+                            "Sin actividad. Pulsa Generar o Play Query.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize().padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(
+                        items = activityLogs.take(150),
+                        key = { it.timestamp + it.type + it.message.take(24) + it.details.take(16) }
+                    ) { log ->
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(
+                                containerColor = when (log.type) {
+                                    "BALANCE" -> MaterialTheme.colorScheme.primaryContainer
+                                    "VALID" -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+                                    "GEN" -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f)
+                                    "ERROR" -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
+                                    else -> MaterialTheme.colorScheme.surface
+                                }
+                            )
+                        ) {
+                            Column(Modifier.fillMaxWidth().padding(8.dp)) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(log.timestamp, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                    Text(log.type, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                }
+                                Text(log.message, style = MaterialTheme.typography.bodyMedium)
+                                if (log.details.isNotEmpty()) {
+                                    Text(
+                                        log.details,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        Spacer(Modifier.height(24.dp))
     }
 }
-
-@Composable
-fun CounterBox(
-    title: String,
-    count: String,
-    modifier: Modifier = Modifier,
-    isHighlight: Boolean = false,
-    onClick: (() -> Unit)? = null
-) {
-    Card(
-        modifier = modifier.then(
-            if (onClick != null) Modifier.clickable { onClick() } else Modifier
-        ),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isHighlight) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
-        )
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text(title, style = MaterialTheme.typography.labelSmall)
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = count,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1
-            )
-        }
-    }
-}
-

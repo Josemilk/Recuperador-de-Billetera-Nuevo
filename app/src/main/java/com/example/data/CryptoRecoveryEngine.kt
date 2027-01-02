@@ -189,6 +189,15 @@ class CryptoRecoveryEngine(private val context: Context) {
 
             var windowCount = 0
             var windowStart = System.currentTimeMillis()
+            onLogUpdate(
+                ActivityLogEntry(
+                    dateFormat.format(Date()),
+                    "GEN",
+                    "Inicio generación · conocidas=$knownCount · pool=${pool.size}",
+                    slots.joinToString(" ") { if (it.isEmpty()) "_" else it }
+                )
+            )
+            onStatsUpdate()
 
             while (isGenerating) {
                 currentPosition++
@@ -268,6 +277,15 @@ class CryptoRecoveryEngine(private val context: Context) {
                     val prog = if (spaceEstimate <= 0) 0.0 else (totalCombinationsCreated / spaceEstimate).coerceIn(0.0, 1.0)
                     queryProgressText = "gen ${(prog * 100).toInt()}% · $combinationsPerSecond/s"
                     onStatsUpdate()
+                    // Heartbeat so live activity log never looks frozen while generating
+                    onLogUpdate(
+                        ActivityLogEntry(
+                            dateFormat.format(Date()),
+                            "GEN",
+                            "Generando $combinationsPerSecond/s · total $totalCombinationsCreated · válidas $validCount · inválidas $invalidCount",
+                            currentSequence.take(64)
+                        )
+                    )
                 }
 
                 // Cooperative yield every 64 iterations (no fixed sleep)

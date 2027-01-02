@@ -135,12 +135,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         engine.onLogUpdate = { log ->
-            _activityLogs.update { listOf(log) + it.take(299) }
-            if (log.type == "VALID") {
-                // No hard memory cap — Room keeps all phrases on disk
-                _validPhrases.update { (it + log.details).distinct() }
+            // Always hop to Main so Compose StateFlow collectors recompose reliably
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                _activityLogs.update { listOf(log) + it.take(299) }
+                if (log.type == "VALID" && log.details.isNotBlank()) {
+                    _validPhrases.update { (it + log.details).distinct() }
+                }
             }
-
         }
 
         engine.onStatsUpdate = {
@@ -451,6 +452,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun queryNetwork(query: String) {
         viewModelScope.launch(Dispatchers.IO) {
             _networkSearching.value = true
+            startForegroundWork()
             try {
                 val list = engine.queryNetworkActivityAll(query)
                 // Put positive balances first
