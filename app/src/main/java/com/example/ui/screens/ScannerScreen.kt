@@ -419,7 +419,7 @@ fun ScannerScreen(viewModel: MainViewModel) {
         Divider()
 
         Text(
-            text = "Registro de la Actividad en Vivo",
+            text = "Registro de la Actividad en Vivo (más recientes arriba)",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold
         )
@@ -428,7 +428,7 @@ fun ScannerScreen(viewModel: MainViewModel) {
             Text("Sin actividad registrada aún.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                activityLogs.take(30).forEach { log ->
+                activityLogs.take(150).forEach { log ->
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.cardColors(

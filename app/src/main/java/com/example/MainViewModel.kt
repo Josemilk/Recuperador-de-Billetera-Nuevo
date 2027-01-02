@@ -15,6 +15,8 @@ import com.example.data.WalletItem
 
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -104,6 +106,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _searchHighlightPhrase = MutableStateFlow<String?>(null)
     val searchHighlightPhrase: StateFlow<String?> = _searchHighlightPhrase.asStateFlow()
 
+    /** phrase|network|address -> display balance or status */
+    private val _catalogBalances = MutableStateFlow<Map<String, String>>(emptyMap())
+    val catalogBalances: StateFlow<Map<String, String>> = _catalogBalances.asStateFlow()
+    private val _catalogPositiveKeys = MutableStateFlow<Set<String>>(emptySet())
+    val catalogPositiveKeys: StateFlow<Set<String>> = _catalogPositiveKeys.asStateFlow()
+    private val _catalogScanRunning = MutableStateFlow(false)
+    val catalogScanRunning: StateFlow<Boolean> = _catalogScanRunning.asStateFlow()
+    private var catalogScanJob: Job? = null
+    private var catalogScanIndex = 0
+
+
     init {
         loadDefaultWordPack(application)
         // Restore valid phrases from Room so progress survives app restarts
@@ -121,7 +134,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         engine.onLogUpdate = { log ->
-            _activityLogs.update { listOf(log) + it.take(99) }
+            _activityLogs.update { listOf(log) + it.take(299) }
             if (log.type == "VALID") {
                 // No hard memory cap — Room keeps all phrases on disk
                 _validPhrases.update { (it + log.details).distinct() }
@@ -326,11 +339,112 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearPhraseAddressCatalog() {
+        stopCatalogBalanceScan()
         _phraseAddressCatalog.value = emptyList()
+        _catalogBalances.value = emptyMap()
+        _catalogPositiveKeys.value = emptySet()
+        catalogScanIndex = 0
         _searchHighlightPhrase.value = null
         _searchHighlightAddress.value = null
         _searchResults.value = emptyList()
     }
+
+    fun stopCatalogBalanceScan() {
+        catalogScanJob?.cancel()
+        catalogScanJob = null
+        _catalogScanRunning.value = false
+        if (!_isGenerating.value && !_isQuerying.value) stopForegroundWork()
+    }
+
+    /**
+     * Query balances for addresses in the phrase catalog.
+     * Stop saves [catalogScanIndex]; next call resumes from there.
+     */
+    fun startOrResumeCatalogBalanceScan() {
+        if (_catalogScanRunning.value) {
+            stopCatalogBalanceScan()
+            return
+        }
+        val catalog = _phraseAddressCatalog.value
+        if (catalog.isEmpty()) {
+            refreshPhraseAddressCatalog()
+        }
+        _catalogScanRunning.value = true
+        startForegroundWork()
+        catalogScanJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val cat = _phraseAddressCatalog.value.ifEmpty {
+                    val phrases = _validPhrases.value
+                    engine.buildPhraseAddressCatalog(phrases, _passphrase.value).also {
+                        _phraseAddressCatalog.value = it
+                    }
+                }
+                if (catalogScanIndex >= cat.size) catalogScanIndex = 0
+                var i = catalogScanIndex
+                while (i < cat.size && _catalogScanRunning.value) {
+                    val entry = cat[i]
+                    catalogScanIndex = i
+                    for ((net, addr) in entry.addresses) {
+                        if (!_catalogScanRunning.value) break
+                        val key = "${entry.phrase}|$net|$addr"
+                        val sym = when {
+                            net.startsWith("Bitcoin") -> "BTC"
+                            net == "Litecoin" -> "LTC"
+                            net == "Dogecoin" -> "DOGE"
+                            net == "Bitcoin Cash" -> "BCH"
+                            net == "Ethereum" -> "ETH"
+                            net == "TRX" -> "TRX"
+                            net == "USDT ERC-20" -> "USDT"
+                            net == "USDT TRC-20" -> "USDT_TRC20"
+                            else -> null
+                        }
+                        val result = try {
+                            if (sym != null) BlockchainApiClient.getBalance(sym, addr)
+                            else {
+                                val p = ProviderRegistry.get(net.substringBefore("/"))
+                                p?.queryBalance(addr)
+                            }
+                        } catch (_: Exception) { null }
+
+                        val label = when {
+                            result == null -> "error"
+                            result.hasPositiveBalance -> {
+                                val amt = result.displayAmount()
+                                _catalogPositiveKeys.update { it + entry.phrase }
+                                engine.onWalletFound(
+                                    WalletItem(
+                                        id = java.util.UUID.randomUUID().toString(),
+                                        phrase = entry.phrase,
+                                        address = "$net: $addr",
+                                        balance = "$amt ($net)",
+                                        timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+                                            .format(java.util.Date()),
+                                        queryStatus = "SUCCESS",
+                                        network = net
+                                    )
+                                )
+                                engine.sendPushNotification(
+                                    "¡Fondos en catálogo!",
+                                    "$net: $amt"
+                                )
+                                "✓ $amt"
+                            }
+                            result.status.name == "ZERO_BALANCE" -> "0"
+                            else -> result.status.name.take(12)
+                        }
+                        _catalogBalances.update { it + (key to label) }
+                    }
+                    i++
+                    catalogScanIndex = i
+                }
+                if (i >= cat.size) catalogScanIndex = 0
+            } finally {
+                _catalogScanRunning.value = false
+                if (!_isGenerating.value && !_isQuerying.value) stopForegroundWork()
+            }
+        }
+    }
+
 
     fun queryNetwork(query: String) {
         viewModelScope.launch(Dispatchers.IO) {

@@ -29,6 +29,9 @@ fun SearchScreen(viewModel: MainViewModel) {
     val searchResults by viewModel.searchResults.collectAsState()
     val catalog by viewModel.phraseAddressCatalog.collectAsState()
     val catalogLoading by viewModel.catalogLoading.collectAsState()
+    val catalogBalances by viewModel.catalogBalances.collectAsState()
+    val catalogPositiveKeys by viewModel.catalogPositiveKeys.collectAsState()
+    val catalogScanRunning by viewModel.catalogScanRunning.collectAsState()
     val highlightPhrase by viewModel.searchHighlightPhrase.collectAsState()
     val highlightAddress by viewModel.searchHighlightAddress.collectAsState()
     val context = LocalContext.current
@@ -138,12 +141,30 @@ fun SearchScreen(viewModel: MainViewModel) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = { viewModel.clearPhraseAddressCatalog() },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Default.Delete, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Vaciar catálogo de direcciones")
+                    Text("Vaciar")
                 }
+                Button(
+                    onClick = { viewModel.startOrResumeCatalogBalanceScan() },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (catalogScanRunning)
+                            MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.tertiary
+                    ),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(if (catalogScanRunning) "Stop saldos" else "Consultar saldos")
+                }
+            }
+            if (catalogScanRunning) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text(
+                    "Consultando saldos del catálogo… (Stop guarda posición)",
+                    style = MaterialTheme.typography.labelSmall
+                )
             }
         }
         if (catalogLoading) {
@@ -153,12 +174,15 @@ fun SearchScreen(viewModel: MainViewModel) {
         }
         items(catalog, key = { it.phrase }) { entry ->
             val phraseHighlighted = highlightPhrase != null && entry.phrase == highlightPhrase
+            val hasPositive = entry.phrase in catalogPositiveKeys
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(
-                    containerColor = if (phraseHighlighted)
-                        MaterialTheme.colorScheme.tertiaryContainer
-                    else MaterialTheme.colorScheme.surfaceVariant
+                    containerColor = when {
+                        hasPositive -> Color(0xFFFFCDD2) // light red
+                        phraseHighlighted -> MaterialTheme.colorScheme.tertiaryContainer
+                        else -> MaterialTheme.colorScheme.surfaceVariant
+                    }
                 )
             ) {
                 Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -166,19 +190,33 @@ fun SearchScreen(viewModel: MainViewModel) {
                         entry.phrase,
                         fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.bodySmall,
-                        fontWeight = if (phraseHighlighted) FontWeight.Bold else FontWeight.Normal
+                        fontWeight = if (phraseHighlighted || hasPositive) FontWeight.Bold else FontWeight.Normal,
+                        color = if (hasPositive) Color(0xFFB71C1C) else Color.Unspecified
                     )
+                    if (hasPositive) {
+                        Text("Saldo positivo detectado", color = Color(0xFFB71C1C), fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelMedium)
+                    }
                     entry.addresses.forEach { (net, addr) ->
+                        val key = "${entry.phrase}|$net|$addr"
+                        val bal = catalogBalances[key]
                         val addrHit = highlightAddress != null &&
                             addr.equals(highlightAddress, ignoreCase = true)
+                        val positiveLine = bal != null && bal.startsWith("✓")
                         Text(
-                            "  $net: $addr",
+                            "  $net: $addr" + (if (bal != null) " · $bal" else ""),
                             fontFamily = FontFamily.Monospace,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (addrHit) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = if (addrHit)
-                                Modifier.background(MaterialTheme.colorScheme.errorContainer)
+                            color = when {
+                                positiveLine -> Color(0xFFB71C1C)
+                                addrHit -> MaterialTheme.colorScheme.error
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = if (addrHit || positiveLine)
+                                Modifier.background(
+                                    if (positiveLine) Color(0xFFFFCDD2)
+                                    else MaterialTheme.colorScheme.errorContainer
+                                )
                             else Modifier
                         )
                     }

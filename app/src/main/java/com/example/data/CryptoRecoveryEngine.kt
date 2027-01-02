@@ -442,12 +442,13 @@ class CryptoRecoveryEngine(private val context: Context) {
                                     sendPushNotification("¡Fondos Encontrados ($net)!", "Saldo: $balanceStr")
                                 }
                                 result.status == BalanceStatus.ZERO_BALANCE -> {
-                                    if (currentIndex <= 5 || currentIndex % 25 == 0) {
+                                    // Log first chains of each phrase + periodic samples
+                                    if (currentIndex <= 8 || currentIndex % 10 == 0) {
                                         onLogUpdate(
                                             ActivityLogEntry(
                                                 timeStr, "QUERY",
-                                                "Saldo 0 verificado $net [$currentIndex/$totalValid]",
-                                                address
+                                                "Saldo 0 · $net [$currentIndex/$totalValid]",
+                                                address.take(42)
                                             )
                                         )
                                     }
