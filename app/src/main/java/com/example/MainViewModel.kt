@@ -92,6 +92,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val networkActivity: StateFlow<NetworkActivityItem?> = _networkActivity.asStateFlow()
     private val _networkActivityList = MutableStateFlow<List<NetworkActivityItem>>(emptyList())
     val networkActivityList: StateFlow<List<NetworkActivityItem>> = _networkActivityList.asStateFlow()
+    private val _networkSearching = MutableStateFlow(false)
+    val networkSearching: StateFlow<Boolean> = _networkSearching.asStateFlow()
+
 
     // Search catalog: valid phrases + derived addresses
     private val _phraseAddressCatalog = MutableStateFlow<List<CryptoRecoveryEngine.PhraseAddressEntry>>(emptyList())
@@ -305,27 +308,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _catalogLoading.value = true
             try {
                 val phrases = _validPhrases.value
-                // UI catalog: last 80 only — avoids OOM / ANR with large packs
-                val limited = if (phrases.size > 80) phrases.takeLast(80) else phrases
-                val catalog = engine.buildPhraseAddressCatalog(limited, _passphrase.value)
-                _phraseAddressCatalog.value = catalog
+                // Full catalog in chunks so UI updates progressively (no hard 80/1000 cap)
+                val out = ArrayList<CryptoRecoveryEngine.PhraseAddressEntry>()
+                var i = 0
+                while (i < phrases.size) {
+                    val end = minOf(i + 100, phrases.size)
+                    val chunk = phrases.subList(i, end)
+                    out.addAll(engine.buildPhraseAddressCatalog(chunk, _passphrase.value))
+                    _phraseAddressCatalog.value = out.toList()
+                    i = end
+                }
+                if (phrases.isEmpty()) _phraseAddressCatalog.value = emptyList()
             } finally {
                 _catalogLoading.value = false
             }
         }
     }
 
+    fun clearPhraseAddressCatalog() {
+        _phraseAddressCatalog.value = emptyList()
+        _searchHighlightPhrase.value = null
+        _searchHighlightAddress.value = null
+        _searchResults.value = emptyList()
+    }
+
     fun queryNetwork(query: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val list = engine.queryNetworkActivityAll(query)
-            _networkActivityList.update { list }
-            _networkActivity.update { list.firstOrNull() }
+            _networkSearching.value = true
+            try {
+                val list = engine.queryNetworkActivityAll(query)
+                // Put positive balances first
+                val sorted = list.sortedByDescending {
+                    when (it.queryStatus) {
+                        "SUCCESS" -> 2
+                        "ZERO_BALANCE" -> 1
+                        else -> 0
+                    }
+                }
+                _networkActivityList.update { sorted }
+                _networkActivity.update { sorted.firstOrNull() }
+            } finally {
+                _networkSearching.value = false
+            }
         }
     }
+
 
     fun clearNetworkResults() {
         _networkActivity.update { null }
         _networkActivityList.update { emptyList() }
+        _networkSearching.value = false
     }
 
     fun exportPhraseAddressCatalogToTxt(): String? {

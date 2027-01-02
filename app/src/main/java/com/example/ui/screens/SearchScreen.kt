@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -89,12 +90,12 @@ fun SearchScreen(viewModel: MainViewModel) {
         }
         item {
             Text(
-                "Frases válidas y direcciones (últimas ${catalog.size})",
+                "Frases válidas y direcciones (${catalog.size})",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                "Máx. 80 en pantalla para no bloquear. Exporta el pack completo con Descargar.",
+                "Sin tope de cantidad. Carga por lotes para no bloquear. Usa Vaciar para limpiar la tarjeta.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -132,6 +133,16 @@ fun SearchScreen(viewModel: MainViewModel) {
                     Icon(Icons.Default.Download, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("TXT")
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { viewModel.clearPhraseAddressCatalog() },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Delete, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Vaciar catálogo de direcciones")
                 }
             }
         }
