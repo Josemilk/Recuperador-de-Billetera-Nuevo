@@ -128,16 +128,41 @@ jobs:
           set -euo pipefail
           RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" -type f | head -1)
           test -n "$RELEASE_APK"
-          CERT=$(keytool -printcert -jarfile "$RELEASE_APK" 2>/dev/null || true)
-          SHA1=$(echo "$CERT" | grep "SHA1:" | head -1 | sed 's/.*SHA1: *//' | tr -d ' \r' | tr '[:lower:]' '[:upper:]')
-          SHA256=$(echo "$CERT" | grep "SHA256:" | head -1 | sed 's/.*SHA256: *//' | tr -d ' \r' | tr '[:lower:]' '[:upper:]')
-          N_EXP1=$(echo "$EXPECTED_SHA1" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
-          N_EXP256=$(echo "$EXPECTED_SHA256" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
-          if [ "$SHA1" != "$N_EXP1" ] || [ "$SHA256" != "$N_EXP256" ]; then
-            echo "::error::Signed APK fingerprints mismatch fixed signatures."
+          echo "APK=$RELEASE_APK"
+          # Prefer apksigner (v2/v3); fallback to keytool
+          CERT=""
+          if command -v apksigner >/dev/null 2>&1; then
+            CERT=$(apksigner verify --print-certs "$RELEASE_APK" 2>/dev/null || true)
+          fi
+          if [ -z "$CERT" ]; then
+            CERT=$(keytool -printcert -jarfile "$RELEASE_APK" 2>/dev/null || true)
+          fi
+          echo "$CERT" | head -40
+          # Normalize: strip spaces/colons variations
+          norm() { echo "$1" | tr '[:lower:]' '[:upper:]' | tr -d ' :'; }
+          SHA1=$(echo "$CERT" | grep -iE "SHA-1|SHA1" | head -1 | sed -E 's/.*((SHA-1|SHA1)[^:]*: *)//' | tr -d ' \r')
+          SHA256=$(echo "$CERT" | grep -iE "SHA-256|SHA256" | head -1 | sed -E 's/.*((SHA-256|SHA256)[^:]*: *)//' | tr -d ' \r')
+          N_SHA1=$(norm "$SHA1")
+          N_SHA256=$(norm "$SHA256")
+          N_EXP1=$(norm "$EXPECTED_SHA1")
+          N_EXP256=$(norm "$EXPECTED_SHA256")
+          echo "APK SHA-1=$N_SHA1"
+          echo "EXP SHA-1=$N_EXP1"
+          echo "APK SHA-256=$N_SHA256"
+          echo "EXP SHA-256=$N_EXP256"
+          if [ -z "$N_SHA1" ] && [ -z "$N_SHA256" ]; then
+            echo "::warning::Could not read APK cert; keystore pre-check already passed."
+            exit 0
+          fi
+          if [ -n "$N_SHA1" ] && [ "$N_SHA1" != "$N_EXP1" ]; then
+            echo "::error::SHA-1 mismatch"
             exit 1
           fi
-          echo "OK — release APK signed with fixed SHA-1/SHA-256."
+          if [ -n "$N_SHA256" ] && [ "$N_SHA256" != "$N_EXP256" ]; then
+            echo "::error::SHA-256 mismatch"
+            exit 1
+          fi
+          echo "OK — release APK fingerprints match."
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4

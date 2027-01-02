@@ -341,34 +341,46 @@ class CryptoRecoveryEngine(private val context: Context) {
 
                 val timeStr = dateFormat.format(Date())
                 
-                // Build (network, address) pairs — Bitcoin expands to BIP44/49/84
-                val targets = mutableListOf<Pair<String, String>>()
+                // ---- Primary BIP-39 / BIP-44 addresses only (priority) ----
+                // Alternative BTC paths (BIP84/BIP49) only if primary BTC query fails transiently.
+                val primaryTargets = mutableListOf<Pair<String, String>>() // netLabel to address
                 for (net in networks) {
-                    if (net == "Bitcoin") {
-                        try {
-                            val words = phrase.trim().split(Regex("\\s+"))
-                            val seed = org.bitcoinj.wallet.DeterministicSeed(words, null, passphrase, 0L)
-                            val master = org.bitcoinj.crypto.HDKeyDerivation.createMasterPrivateKey(seed.seedBytes)
-                            for ((label, addr) in deriveBitcoinAddressSet(master)) {
-                                targets.add("Bitcoin/$label" to addr)
+                    if (!isQuerying) break
+                    try {
+                        when (net) {
+                            "Bitcoin" -> {
+                                val words = phrase.trim().split(Regex("\\s+"))
+                                val seed = org.bitcoinj.wallet.DeterministicSeed(words, null, passphrase, 0L)
+                                val master = org.bitcoinj.crypto.HDKeyDerivation.createMasterPrivateKey(seed.seedBytes)
+                                // PRIMARY: BIP44 m/44'/0'/0'/0/0
+                                val bip44 = deriveBitcoinAddressSet(master).firstOrNull { it.first == "BIP44" }?.second
+                                    ?: deriveMultiChainAddress(phrase, passphrase, "Bitcoin")
+                                if (!bip44.startsWith("error:")) {
+                                    primaryTargets.add("Bitcoin/BIP44" to bip44)
+                                }
                             }
-                        } catch (e: Exception) {
-                            targets.add("Bitcoin" to deriveMultiChainAddress(phrase, passphrase, "Bitcoin"))
+                            else -> {
+                                val addr = deriveMultiChainAddress(phrase, passphrase, net)
+                                if (!addr.startsWith("error:")) {
+                                    primaryTargets.add(net to addr)
+                                } else if (currentIndex <= 3 || currentIndex % 50 == 0) {
+                                    onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Derivación fallida $net", addr))
+                                }
+                            }
                         }
-                    } else {
-                        targets.add(net to deriveMultiChainAddress(phrase, passphrase, net))
+                    } catch (e: Exception) {
+                        if (currentIndex <= 3 || currentIndex % 50 == 0) {
+                            onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Derivación fallida $net", e.message ?: ""))
+                        }
                     }
                 }
 
-                // Limited parallel checks per phrase (crypto unchanged; HTTP concurrency controlled)
+                // Query primary targets (limited parallelism)
                 val semaphore = kotlinx.coroutines.sync.Semaphore(2)
-                val jobs = targets.map { (net, address) ->
+                val btcPrimaryFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+                val jobs = primaryTargets.map { (net, address) ->
                     async(Dispatchers.IO) {
                         if (!isQuerying) return@async
-                        if (address.startsWith("error:")) {
-                            if (currentIndex <= 3 || currentIndex % 50 == 0) onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Derivación fallida $net", address))
-                            return@async
-                        }
                         semaphore.acquire()
                         try {
                             val balanceNet = when {
@@ -387,7 +399,6 @@ class CryptoRecoveryEngine(private val context: Context) {
                                 else -> null
                             }
                             val result = if (apiSymbol != null) {
-                                // Primary path: documented BlockchainApiClient endpoints
                                 BlockchainApiClient.getBalance(apiSymbol, address)
                             } else {
                                 val provider = ProviderRegistry.get(balanceNet)
@@ -410,7 +421,13 @@ class CryptoRecoveryEngine(private val context: Context) {
                                     balanceFoundCount++
                                     val cacheTag = if (result.fromCache) " [caché]" else " [live]"
                                     val balanceStr = "${result.displayAmount()} ($net)$cacheTag"
-                                    onLogUpdate(ActivityLogEntry(timeStr, "BALANCE", "¡FONDOS ENCONTRADOS ($currentIndex/$totalValid)!", "$address -> $balanceStr"))
+                                    onLogUpdate(
+                                        ActivityLogEntry(
+                                            timeStr, "BALANCE",
+                                            "¡FONDOS ENCONTRADOS ($currentIndex/$totalValid)!",
+                                            "$address -> $balanceStr"
+                                        )
+                                    )
                                     onWalletFound(
                                         WalletItem(
                                             id = UUID.randomUUID().toString(),
@@ -426,18 +443,23 @@ class CryptoRecoveryEngine(private val context: Context) {
                                 }
                                 result.status == BalanceStatus.ZERO_BALANCE -> {
                                     if (currentIndex <= 5 || currentIndex % 25 == 0) {
-                                        onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Saldo 0 verificado $net [$currentIndex/$totalValid]", address))
+                                        onLogUpdate(
+                                            ActivityLogEntry(
+                                                timeStr, "QUERY",
+                                                "Saldo 0 verificado $net [$currentIndex/$totalValid]",
+                                                address
+                                            )
+                                        )
                                     }
                                 }
                                 else -> {
-                                    // Sample transient network errors to avoid log flood
+                                    if (balanceNet == "Bitcoin") btcPrimaryFailed.set(true)
                                     val sample = currentIndex <= 5 || currentIndex % 40 == 0 ||
                                         result.status == BalanceStatus.INVALID_ADDRESS
                                     if (sample) {
                                         onLogUpdate(
                                             ActivityLogEntry(
-                                                timeStr,
-                                                "ERROR",
+                                                timeStr, "ERROR",
                                                 "${result.status} $net [$currentIndex/$totalValid]",
                                                 "${result.message.ifBlank { result.status.name }} @ $address".take(160)
                                             )
@@ -451,6 +473,45 @@ class CryptoRecoveryEngine(private val context: Context) {
                     }
                 }
                 jobs.awaitAll()
+
+                // ---- Fallback: other BTC derivations only if primary BIP44 query failed ----
+                if (isQuerying && btcPrimaryFailed.get()) {
+                    try {
+                        val words = phrase.trim().split(Regex("\\s+"))
+                        val seed = org.bitcoinj.wallet.DeterministicSeed(words, null, passphrase, 0L)
+                        val master = org.bitcoinj.crypto.HDKeyDerivation.createMasterPrivateKey(seed.seedBytes)
+                        val alt = deriveBitcoinAddressSet(master)
+                            .filter { it.first != "BIP44" }
+                        for ((label, addr) in alt) {
+                            if (!isQuerying) break
+                            if (addr.startsWith("error:")) continue
+                            val result = BlockchainApiClient.getBalance("BTC", addr)
+                            if (result.hasPositiveBalance) {
+                                balanceFoundCount++
+                                val balanceStr = "${result.displayAmount()} (Bitcoin/$label)"
+                                onLogUpdate(
+                                    ActivityLogEntry(
+                                        timeStr, "BALANCE",
+                                        "¡FONDOS (fallback $label)!",
+                                        "$addr -> $balanceStr"
+                                    )
+                                )
+                                onWalletFound(
+                                    WalletItem(
+                                        id = UUID.randomUUID().toString(),
+                                        phrase = phrase,
+                                        address = "Bitcoin/$label: $addr",
+                                        balance = balanceStr,
+                                        timestamp = timeStr,
+                                        queryStatus = "SUCCESS_FALLBACK_$label",
+                                        network = "Bitcoin"
+                                    )
+                                )
+                            }
+                        }
+                    } catch (_: Exception) { }
+                }
+
 
                 onStatsUpdate()
             }
@@ -531,8 +592,9 @@ class CryptoRecoveryEngine(private val context: Context) {
 
             when (network) {
                 "Bitcoin" -> {
+                    // Priority: BIP44 (BIP-39 → BIP-32 → BIP-44). Other paths only via fallback query.
                     val addrs = deriveBitcoinAddressSet(masterKey)
-                    addrs.firstOrNull { it.first == "BIP84" }?.second
+                    addrs.firstOrNull { it.first == "BIP44" }?.second
                         ?: addrs.firstOrNull()?.second
                         ?: "error:no-btc-addr"
                 }
