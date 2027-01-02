@@ -361,12 +361,12 @@ class CryptoRecoveryEngine(private val context: Context) {
                 }
 
                 // Limited parallel checks per phrase (crypto unchanged; HTTP concurrency controlled)
-                val semaphore = kotlinx.coroutines.sync.Semaphore(3)
+                val semaphore = kotlinx.coroutines.sync.Semaphore(2)
                 val jobs = targets.map { (net, address) ->
                     async(Dispatchers.IO) {
                         if (!isQuerying) return@async
                         if (address.startsWith("error:")) {
-                            onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Derivación fallida $net", address))
+                            if (currentIndex <= 3 || currentIndex % 50 == 0) onLogUpdate(ActivityLogEntry(timeStr, "QUERY", "Derivación fallida $net", address))
                             return@async
                         }
                         semaphore.acquire()
@@ -430,14 +430,19 @@ class CryptoRecoveryEngine(private val context: Context) {
                                     }
                                 }
                                 else -> {
-                                    onLogUpdate(
-                                        ActivityLogEntry(
-                                            timeStr,
-                                            "ERROR",
-                                            "${result.status} $net [$currentIndex/$totalValid]",
-                                            "${result.message.ifBlank { result.status.name }} @ $address"
+                                    // Sample transient network errors to avoid log flood
+                                    val sample = currentIndex <= 5 || currentIndex % 40 == 0 ||
+                                        result.status == BalanceStatus.INVALID_ADDRESS
+                                    if (sample) {
+                                        onLogUpdate(
+                                            ActivityLogEntry(
+                                                timeStr,
+                                                "ERROR",
+                                                "${result.status} $net [$currentIndex/$totalValid]",
+                                                "${result.message.ifBlank { result.status.name }} @ $address".take(160)
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             }
                         } finally {
@@ -567,6 +572,24 @@ class CryptoRecoveryEngine(private val context: Context) {
                     // BIP44 coin type 195: m/44'/195'/0'/0/0
                     val key = deriveEvmKey(masterKey, coinType = 195)
                     TronAddress.fromDeterministicKey(key)
+                }
+                "Litecoin" -> {
+                    // BIP44 coin type 2, P2PKH version 0x30
+                    val key = deriveEvmKey(masterKey, coinType = 2) // same path helper: purpose 44
+                    val hash160 = org.bitcoinj.core.Utils.sha256hash160(key.pubKey)
+                    val payload = ByteArray(21)
+                    payload[0] = 0x30.toByte()
+                    System.arraycopy(hash160, 0, payload, 1, 20)
+                    Base58.encodeCheck(payload)
+                }
+                "Dogecoin" -> {
+                    // BIP44 coin type 3, P2PKH version 0x1e
+                    val key = deriveEvmKey(masterKey, coinType = 3)
+                    val hash160 = org.bitcoinj.core.Utils.sha256hash160(key.pubKey)
+                    val payload = ByteArray(21)
+                    payload[0] = 0x1e.toByte()
+                    System.arraycopy(hash160, 0, payload, 1, 20)
+                    Base58.encodeCheck(payload)
                 }
                 else -> "error:unsupported-network"
             }

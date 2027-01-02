@@ -296,12 +296,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val _catalogLoading = MutableStateFlow(false)
+    val catalogLoading: StateFlow<Boolean> = _catalogLoading.asStateFlow()
+
     fun refreshPhraseAddressCatalog() {
-        val phrases = _validPhrases.value
-        // Cap derivation work per refresh to keep UI responsive; full export uses engine streaming
-        val limited = if (phrases.size > 2_000) phrases.takeLast(2_000) else phrases
-        val catalog = engine.buildPhraseAddressCatalog(limited, _passphrase.value)
-        _phraseAddressCatalog.value = catalog
+        viewModelScope.launch(Dispatchers.IO) {
+            if (_catalogLoading.value) return@launch
+            _catalogLoading.value = true
+            try {
+                val phrases = _validPhrases.value
+                // UI catalog: last 80 only — avoids OOM / ANR with large packs
+                val limited = if (phrases.size > 80) phrases.takeLast(80) else phrases
+                val catalog = engine.buildPhraseAddressCatalog(limited, _passphrase.value)
+                _phraseAddressCatalog.value = catalog
+            } finally {
+                _catalogLoading.value = false
+            }
+        }
     }
 
     fun queryNetwork(query: String) {

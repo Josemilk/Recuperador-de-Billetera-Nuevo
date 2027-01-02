@@ -4,8 +4,8 @@ Toda APK **release** generada por GitHub Actions debe firmarse con este certific
 
 | Algoritmo | Fingerprint |
 |-----------|-------------|
-| **SHA-1** | `69:15:5C:1F:5D:D1:3B:90:16:01:A1:D6:20:39:97:4C:71:DA:D9:87` |
-| **SHA-256** | `13:1A:C8:4A:42:40:B0:AD:92:1C:A7:00:F0:DB:D9:98:4B:75:54:FB:99:F4:0F:96:C9:7F:08:E9:5C:AC:95:2A` |
+| **SHA-1** | `94:6F:93:CA:CA:A1:E0:D8:0B:8E:B2:67:B6:66:2D:52:30:D9:04:34` |
+| **SHA-256** | `CF:44:50:5C:BE:72:37:20:23:93:39:A8:B6:9D:A4:00:8F:94:DF:32:23:3D:A2:AB:75:F2:2F:40:71:46:E4:0C` |
 
 El workflow **falla** si:
 

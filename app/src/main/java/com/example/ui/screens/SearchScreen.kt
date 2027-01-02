@@ -1,13 +1,16 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,187 +27,167 @@ fun SearchScreen(viewModel: MainViewModel) {
     var searchQuery by remember { mutableStateOf("") }
     val searchResults by viewModel.searchResults.collectAsState()
     val catalog by viewModel.phraseAddressCatalog.collectAsState()
+    val catalogLoading by viewModel.catalogLoading.collectAsState()
     val highlightPhrase by viewModel.searchHighlightPhrase.collectAsState()
     val highlightAddress by viewModel.searchHighlightAddress.collectAsState()
-    val scrollState = rememberScrollState()
     val context = LocalContext.current
 
-    LaunchedEffect(Unit) {
-        if (catalog.isEmpty()) {
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        try {
+            val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            val lines = text.lines()
+            viewModel.importValidPhrases(lines)
             viewModel.refreshPhraseAddressCatalog()
+            android.widget.Toast.makeText(context, "Pack importado (${lines.size} líneas)", android.widget.Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            android.widget.Toast.makeText(context, "Error al leer: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(scrollState)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+    LaunchedEffect(Unit) {
+        if (catalog.isEmpty()) viewModel.refreshPhraseAddressCatalog()
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = "Ecosistema de Búsqueda",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.primary
-        )
-
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            label = { Text("Dirección o frase para buscar coincidencia") },
-            modifier = Modifier.fillMaxWidth(),
-            trailingIcon = {
-                IconButton(
-                    onClick = { viewModel.search(searchQuery) },
-                    modifier = Modifier.minimumInteractiveComponentSize().size(48.dp)
-                ) {
-                    Icon(Icons.Default.Search, contentDescription = "Buscar")
-                }
-            },
-            singleLine = true
-        )
-
-        Button(
-            onClick = { viewModel.search(searchQuery) },
-            modifier = Modifier.fillMaxWidth().height(48.dp)
-        ) {
-            Icon(Icons.Default.Search, contentDescription = null)
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Buscar Coincidencias")
+        item {
+            Text(
+                text = "Ecosistema de Búsqueda",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
         }
-
-        Divider()
-
-        // --- Catalog card: phrases + addresses ---
-        Text(
-            text = "Frases válidas y direcciones asociadas",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold
-        )
-        Text(
-            text = "El buscador también consulta esta tarjeta. Una dirección coincidente se resalta.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedButton(
-                onClick = { viewModel.refreshPhraseAddressCatalog() },
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Actualizar")
-            }
-            OutlinedButton(
-                onClick = {
-                    val path = viewModel.exportPhraseAddressCatalogToTxt()
-                    android.widget.Toast.makeText(
-                        context,
-                        if (path != null) "Guardado: $path" else "Sin datos para exportar",
-                        android.widget.Toast.LENGTH_LONG
-                    ).show()
+        item {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                label = { Text("Dirección o frase") },
+                modifier = Modifier.fillMaxWidth(),
+                trailingIcon = {
+                    IconButton(onClick = { viewModel.search(searchQuery) }) {
+                        Icon(Icons.Default.Search, contentDescription = "Buscar")
+                    }
                 },
-                modifier = Modifier.weight(1f)
+                singleLine = true
+            )
+        }
+        item {
+            Button(
+                onClick = { viewModel.search(searchQuery) },
+                modifier = Modifier.fillMaxWidth().height(48.dp)
             ) {
-                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Descargar TXT")
+                Icon(Icons.Default.Search, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("Buscar Coincidencias")
             }
         }
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+        item {
+            Text(
+                "Frases válidas y direcciones (últimas ${catalog.size})",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                "Máx. 80 en pantalla para no bloquear. Exporta el pack completo con Descargar.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { viewModel.refreshPhraseAddressCatalog() },
+                    enabled = !catalogLoading,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Refresh, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (catalogLoading) "…" else "Actualizar")
+                }
+                OutlinedButton(
+                    onClick = { importLauncher.launch("text/*") },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.UploadFile, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Subir pack")
+                }
+                OutlinedButton(
+                    onClick = {
+                        val path = viewModel.exportPhraseAddressCatalogToTxt()
+                        android.widget.Toast.makeText(
+                            context,
+                            if (path != null) "Guardado: $path" else "Sin datos",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Download, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("TXT")
+                }
+            }
+        }
+        if (catalogLoading) {
+            item {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        }
+        items(catalog, key = { it.phrase }) { entry ->
+            val phraseHighlighted = highlightPhrase != null && entry.phrase == highlightPhrase
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (phraseHighlighted)
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    else MaterialTheme.colorScheme.surfaceVariant
+                )
             ) {
-                if (catalog.isEmpty()) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        "No hay frases en el catálogo. Genera o importa válidas y pulsa Actualizar.",
-                        style = MaterialTheme.typography.bodyMedium
+                        entry.phrase,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = if (phraseHighlighted) FontWeight.Bold else FontWeight.Normal
                     )
-                } else {
-                    Text(
-                        "${catalog.size} frase(s) en catálogo",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                    catalog.forEach { entry ->
-                        val phraseHighlighted =
-                            highlightPhrase != null && entry.phrase == highlightPhrase
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .then(
-                                    if (phraseHighlighted)
-                                        Modifier.background(
-                                            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f)
-                                        )
-                                    else Modifier
-                                )
-                                .padding(8.dp)
-                        ) {
-                            Text(
-                                text = entry.phrase,
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = if (phraseHighlighted) FontWeight.Bold else FontWeight.Normal,
-                                color = if (phraseHighlighted) MaterialTheme.colorScheme.tertiary else Color.Unspecified
-                            )
-                            entry.addresses.forEach { (net, addr) ->
-                                val addrHit =
-                                    highlightAddress != null && addr.equals(highlightAddress, ignoreCase = true)
-                                Text(
-                                    text = "  $net: $addr",
-                                    fontFamily = FontFamily.Monospace,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = if (addrHit) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (addrHit) MaterialTheme.colorScheme.error
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = if (addrHit)
-                                        Modifier
-                                            .background(MaterialTheme.colorScheme.errorContainer)
-                                            .padding(horizontal = 4.dp)
-                                    else Modifier
-                                )
-                            }
-                        }
-                        Divider()
+                    entry.addresses.forEach { (net, addr) ->
+                        val addrHit = highlightAddress != null &&
+                            addr.equals(highlightAddress, ignoreCase = true)
+                        Text(
+                            "  $net: $addr",
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (addrHit) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = if (addrHit)
+                                Modifier.background(MaterialTheme.colorScheme.errorContainer)
+                            else Modifier
+                        )
                     }
                 }
             }
         }
-
-        Divider()
-
-        Text(
-            text = "Resultados de la Búsqueda (${searchResults.size})",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold
-        )
-
+        item {
+            Divider()
+            Text(
+                "Resultados (${searchResults.size})",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
         if (searchResults.isEmpty()) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-            ) {
-                Box(
-                    modifier = Modifier.fillMaxWidth().padding(24.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("Sin coincidencias. Introduce una frase o dirección del catálogo o de la red.")
-                }
+            item {
+                Text("Sin coincidencias todavía.", style = MaterialTheme.typography.bodyMedium)
             }
         } else {
-            searchResults.forEach { item ->
+            items(searchResults, key = { it.id }) { item ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(
@@ -214,15 +197,14 @@ fun SearchScreen(viewModel: MainViewModel) {
                     )
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Estado: ${item.queryStatus}", fontWeight = FontWeight.Bold)
-                        Text("Red: ${item.network}")
+                        Text("${item.queryStatus} · ${item.network}", fontWeight = FontWeight.Bold)
                         Text(item.address, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                        Text("Frase:", style = MaterialTheme.typography.labelMedium)
                         Text(item.phrase, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                        Text("Saldo / nota: ${item.balance}")
+                        Text("Saldo/nota: ${item.balance}")
                     }
                 }
             }
         }
+        item { Spacer(Modifier.height(24.dp)) }
     }
 }
